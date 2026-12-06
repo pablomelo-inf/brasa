@@ -1,0 +1,351 @@
+//! The window's texts in Portuguese, English and Spanish. One `Texts` struct, so a language that
+//! lacks a text does not compile. Texts with a value use "{}", filled by `fill`.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lang {
+    Pt,
+    En,
+    Es,
+}
+
+impl Lang {
+    pub const ALL: [Lang; 3] = [Lang::Pt, Lang::En, Lang::Es];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Lang::Pt => "pt",
+            Lang::En => "en",
+            Lang::Es => "es",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<Lang> {
+        Lang::ALL.into_iter().find(|l| l.code() == code)
+    }
+
+    /// The language of a locale as the system gives it: "pt_BR.UTF-8", "es-AR", "pt".
+    pub fn from_locale(locale: &str) -> Option<Lang> {
+        let code = locale
+            .split(['_', '-', '.', '@'])
+            .next()?
+            .to_ascii_lowercase();
+        Lang::from_code(&code)
+    }
+
+    /// The language the user chose (SAVED), else the system's, else English.
+    pub fn pick(saved: Option<&str>, locale: &str) -> Lang {
+        saved
+            .and_then(Lang::from_code)
+            .or_else(|| Lang::from_locale(locale))
+            .unwrap_or(Lang::En)
+    }
+
+    pub fn texts(self) -> &'static Texts {
+        match self {
+            Lang::Pt => &PT,
+            Lang::En => &EN,
+            Lang::Es => &ES,
+        }
+    }
+}
+
+/// "{}" in TEMPLATE replaced by VALUE.
+pub fn fill(template: &str, value: impl std::fmt::Display) -> String {
+    template.replacen("{}", &value.to_string(), 1)
+}
+
+pub struct Texts {
+    /// The language's own name, as the language menu shows it.
+    pub name: &'static str,
+    pub language: &'static str,
+    pub choose_lang: &'static str,
+    pub choose_text: &'static str,
+    pub ok: &'static str,
+    pub save: &'static str,
+    pub filter: &'static str,
+    pub new: &'static str,
+    pub attach: &'static str,
+    pub rename: &'static str,
+    pub detach: &'static str,
+    pub kill: &'static str,
+    pub name_field: &'static str,
+    pub folder: &'static str,
+    pub cancel: &'static str,
+    pub create: &'static str,
+    pub in_use: &'static str,
+    pub free: &'static str,
+    pub none: &'static str,
+    pub no_match: &'static str,
+    pub new_title: &'static str,
+    pub new_text: &'static str,
+    pub rename_title: &'static str,
+    pub rename_text: &'static str,
+    pub kill_title: &'static str,
+    pub kill_text: &'static str,
+    pub kill_ok: &'static str,
+    pub home_warn: &'static str,
+    pub no_tm: &'static str,
+    pub hint: &'static str,
+    pub never_saved: &'static str,
+    pub saved: &'static str,
+    pub just_now: &'static str,
+    pub minutes_ago: &'static str,
+    pub hours_ago: &'static str,
+    pub days_ago: &'static str,
+    pub sessions_one: &'static str,
+    pub sessions_many: &'static str,
+    pub windows_one: &'static str,
+    pub windows_many: &'static str,
+    pub in_use_n: &'static str,
+    pub free_one: &'static str,
+    pub free_many: &'static str,
+    pub active: &'static str,
+    pub search: &'static str,
+    pub matches_one: &'static str,
+    pub matches_many: &'static str,
+    pub no_matches: &'static str,
+    /// The icon that folds and unfolds the session list (its name for screen readers and its tooltip).
+    pub list: &'static str,
+}
+
+impl Texts {
+    /// "1 session" / "2 sessions" from the ONE and MANY templates.
+    pub fn count(&self, n: usize, one: &str, many: &str) -> String {
+        fill(if n == 1 { one } else { many }, n)
+    }
+}
+
+const EN: Texts = Texts {
+    name: "English",
+    language: "Language",
+    choose_lang: "Choose the language",
+    choose_text: "You can change it later at the top of the window.",
+    ok: "OK",
+    save: "Save now",
+    filter: "Filter sessions",
+    new: "+ New",
+    attach: "Open in terminal",
+    rename: "Rename",
+    detach: "Detach",
+    kill: "Kill",
+    name_field: "Name",
+    folder: "Folder",
+    cancel: "Cancel",
+    create: "Create",
+    in_use: "in use",
+    free: "free",
+    none: "No sessions yet. Create one with New (n).",
+    no_match: "No session matches the filter.",
+    new_title: "New session",
+    new_text: "It starts in this folder and keeps running in the background.",
+    rename_title: "Rename \"{}\"",
+    rename_text: "Only the name changes; what runs in it keeps running.",
+    kill_title: "Kill \"{}\"?",
+    kill_text: "Everything running in it stops. This cannot be undone.",
+    kill_ok: "Kill it",
+    home_warn: "\"{}\" runs in ~ (no folder of its own).",
+    no_tm: "tm was not found. Install brasa with: make setup (in the repository folder).",
+    hint: "Enter opens · n new · r rename · d detach · Delete kills · s saves · / filters · f searches the screen",
+    never_saved: "no save yet",
+    saved: "last save {}",
+    just_now: "just now",
+    minutes_ago: "{} min ago",
+    hours_ago: "{} h ago",
+    days_ago: "{} days ago",
+    sessions_one: "{} session",
+    sessions_many: "{} sessions",
+    windows_one: "{} window",
+    windows_many: "{} windows",
+    in_use_n: "{} in use",
+    free_one: "{} free",
+    free_many: "{} free",
+    active: "active: {}",
+    search: "Search the screen",
+    matches_one: "{} match",
+    matches_many: "{} matches",
+    no_matches: "No match",
+    list: "Sessions",
+};
+
+const PT: Texts = Texts {
+    name: "Português",
+    language: "Idioma",
+    choose_lang: "Escolha o idioma",
+    choose_text: "Dá para trocar depois, no topo da janela.",
+    ok: "OK",
+    save: "Salvar agora",
+    filter: "Filtrar sessões",
+    new: "+ Nova",
+    attach: "Abrir no terminal",
+    rename: "Renomear",
+    detach: "Desconectar",
+    kill: "Encerrar",
+    name_field: "Nome",
+    folder: "Pasta",
+    cancel: "Cancelar",
+    create: "Criar",
+    in_use: "em uso",
+    free: "livre",
+    none: "Nenhuma sessão ainda. Crie uma em Nova (n).",
+    no_match: "Nenhuma sessão bate com o filtro.",
+    new_title: "Nova sessão",
+    new_text: "Ela começa nesta pasta e continua rodando em segundo plano.",
+    rename_title: "Renomear \"{}\"",
+    rename_text: "Só o nome muda; o que roda nela continua rodando.",
+    kill_title: "Encerrar \"{}\"?",
+    kill_text: "Tudo que roda nela para. Não dá para desfazer.",
+    kill_ok: "Encerrar sessão",
+    home_warn: "\"{}\" roda em ~ (sem pasta própria).",
+    no_tm: "O tm não foi encontrado. Instale o brasa com: make setup (na pasta do repositório).",
+    hint: "Enter abre · n nova · r renomeia · d desconecta · Delete encerra · s salva · / filtra · f busca na tela",
+    never_saved: "nenhum save ainda",
+    saved: "último save {}",
+    just_now: "agora há pouco",
+    minutes_ago: "há {} min",
+    hours_ago: "há {} h",
+    days_ago: "há {} dias",
+    sessions_one: "{} sessão",
+    sessions_many: "{} sessões",
+    windows_one: "{} janela",
+    windows_many: "{} janelas",
+    in_use_n: "{} em uso",
+    free_one: "{} livre",
+    free_many: "{} livres",
+    active: "ativa: {}",
+    search: "Buscar na tela",
+    matches_one: "{} ocorrência",
+    matches_many: "{} ocorrências",
+    no_matches: "Nada encontrado",
+    list: "Sessões",
+};
+
+const ES: Texts = Texts {
+    name: "Español",
+    language: "Idioma",
+    choose_lang: "Elige el idioma",
+    choose_text: "Puedes cambiarlo después, arriba en la ventana.",
+    ok: "OK",
+    save: "Guardar ahora",
+    filter: "Filtrar sesiones",
+    new: "+ Nueva",
+    attach: "Abrir en terminal",
+    rename: "Renombrar",
+    detach: "Desconectar",
+    kill: "Cerrar",
+    name_field: "Nombre",
+    folder: "Carpeta",
+    cancel: "Cancelar",
+    create: "Crear",
+    in_use: "en uso",
+    free: "libre",
+    none: "Aún no hay sesiones. Crea una en Nueva (n).",
+    no_match: "Ninguna sesión coincide con el filtro.",
+    new_title: "Nueva sesión",
+    new_text: "Empieza en esta carpeta y sigue ejecutándose en segundo plano.",
+    rename_title: "Renombrar \"{}\"",
+    rename_text: "Solo cambia el nombre; lo que corre en ella sigue corriendo.",
+    kill_title: "¿Cerrar \"{}\"?",
+    kill_text: "Todo lo que corre en ella se detiene. No se puede deshacer.",
+    kill_ok: "Cerrar sesión",
+    home_warn: "\"{}\" corre en ~ (sin carpeta propia).",
+    no_tm: "No se encontró tm. Instala brasa con: make setup (en la carpeta del repositorio).",
+    hint: "Enter abre · n nueva · r renombra · d desconecta · Supr cierra · s guarda · / filtra · f busca en la pantalla",
+    never_saved: "sin guardados aún",
+    saved: "último guardado {}",
+    just_now: "hace un momento",
+    minutes_ago: "hace {} min",
+    hours_ago: "hace {} h",
+    days_ago: "hace {} días",
+    sessions_one: "{} sesión",
+    sessions_many: "{} sesiones",
+    windows_one: "{} ventana",
+    windows_many: "{} ventanas",
+    in_use_n: "{} en uso",
+    free_one: "{} libre",
+    free_many: "{} libres",
+    active: "activa: {}",
+    search: "Buscar en la pantalla",
+    matches_one: "{} coincidencia",
+    matches_many: "{} coincidencias",
+    no_matches: "Sin coincidencias",
+    list: "Sesiones",
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codes_go_both_ways() {
+        for l in Lang::ALL {
+            assert_eq!(Lang::from_code(l.code()), Some(l));
+        }
+        assert_eq!(Lang::Pt.code(), "pt");
+        assert_eq!(Lang::from_code("de"), None);
+        assert_eq!(Lang::from_code(""), None);
+    }
+
+    #[test]
+    fn locales_as_systems_write_them() {
+        assert_eq!(Lang::from_locale("pt_BR.UTF-8"), Some(Lang::Pt));
+        assert_eq!(Lang::from_locale("es-AR"), Some(Lang::Es));
+        assert_eq!(Lang::from_locale("en_US"), Some(Lang::En));
+        assert_eq!(Lang::from_locale("PT_br"), Some(Lang::Pt));
+        assert_eq!(Lang::from_locale("de_DE.UTF-8"), None);
+        assert_eq!(Lang::from_locale("C"), None);
+        assert_eq!(Lang::from_locale(""), None);
+    }
+
+    #[test]
+    fn the_saved_choice_wins_then_the_system_then_english() {
+        assert_eq!(Lang::pick(Some("es"), "pt_BR.UTF-8"), Lang::Es);
+        assert_eq!(Lang::pick(None, "pt_BR.UTF-8"), Lang::Pt);
+        assert_eq!(Lang::pick(Some("xx"), "pt_BR.UTF-8"), Lang::Pt);
+        assert_eq!(Lang::pick(None, "C"), Lang::En);
+    }
+
+    #[test]
+    fn each_language_names_itself() {
+        let names: Vec<_> = Lang::ALL.iter().map(|l| l.texts().name).collect();
+        assert_eq!(names, ["Português", "English", "Español"]);
+    }
+
+    #[test]
+    fn templates_keep_their_placeholder_in_every_language() {
+        for l in Lang::ALL {
+            let t = l.texts();
+            for (field, s) in [
+                ("rename_title", t.rename_title),
+                ("kill_title", t.kill_title),
+                ("home_warn", t.home_warn),
+                ("saved", t.saved),
+                ("minutes_ago", t.minutes_ago),
+                ("hours_ago", t.hours_ago),
+                ("days_ago", t.days_ago),
+                ("sessions_one", t.sessions_one),
+                ("sessions_many", t.sessions_many),
+                ("windows_one", t.windows_one),
+                ("windows_many", t.windows_many),
+                ("in_use_n", t.in_use_n),
+                ("free_one", t.free_one),
+                ("free_many", t.free_many),
+                ("active", t.active),
+                ("matches_one", t.matches_one),
+                ("matches_many", t.matches_many),
+            ] {
+                assert_eq!(s.matches("{}").count(), 1, "{:?}.{field}: {s:?}", l);
+            }
+        }
+    }
+
+    #[test]
+    fn fill_and_plurals() {
+        assert_eq!(fill("ativa: {}", "vim"), "ativa: vim");
+        let t = Lang::Pt.texts();
+        assert_eq!(t.count(1, t.sessions_one, t.sessions_many), "1 sessão");
+        assert_eq!(t.count(2, t.sessions_one, t.sessions_many), "2 sessões");
+        assert_eq!(t.count(0, t.sessions_one, t.sessions_many), "0 sessões");
+        let e = Lang::En.texts();
+        assert_eq!(e.count(1, e.windows_one, e.windows_many), "1 window");
+    }
+}

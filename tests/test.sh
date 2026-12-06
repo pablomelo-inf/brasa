@@ -233,13 +233,14 @@ echo y | PATH="$WORK/bin:$PATH" q tm uninstall
 rm -rf "$HOME/.tmux" "$HOME/.tmux.conf" "$XDG_DATA_HOME/tmux"
 q tm conf; q tm link
 
-# --- ui-install: downloads the pinned brasa-ui, refuses a changed one --------
+# --- ui-install: downloads the pinned brasa window, refuses a changed one -----
 # A copy of tm pinned to a fake local release (file://), so no network. Its repo is not the one linked
 # in ~/.local/bin, so its uninstall below leaves those links alone.
 case $(uname -m) in aarch64 | arm64) ui_arch=aarch64 ;; *) ui_arch=x86_64 ;; esac
-mkdir -p "$WORK/pin/bin" "$WORK/rel/v9.9.9"
-ui_file="$WORK/rel/v9.9.9/brasa-ui-$ui_arch-linux"
-printf '#!/bin/sh\necho fake brasa-ui\n' > "$ui_file"
+mkdir -p "$WORK/pin/bin" "$WORK/pin/ui/icons" "$WORK/rel/v9.9.9"
+cp "$REPO/ui/icons/brasa.svg" "$WORK/pin/ui/icons/"
+ui_file="$WORK/rel/v9.9.9/brasa-$ui_arch-linux"
+printf '#!/bin/sh\necho fake brasa\n' > "$ui_file"
 ui_sha=$(sha256sum < "$ui_file" | cut -d' ' -f1)
 pin_tm() { # pin_tm VERSION SHA: writes the pinned copy
   sed -e "s|^UI_VERSION=.*|UI_VERSION=$1|" -e "s|^UI_SHA256_X86_64=.*|UI_SHA256_X86_64=$2|" \
@@ -248,19 +249,29 @@ pin_tm() { # pin_tm VERSION SHA: writes the pinned copy
   chmod +x "$WORK/pin/bin/tm"
 }
 pt() { "$WORK/pin/bin/tm" "$@"; }
-ui_dest="$HOME/.local/bin/brasa-ui"
-leftovers() { find "$HOME/.local/bin" -name '.brasa-ui.*' | grep -q .; }
+ui_dest="$HOME/.local/bin/brasa"
+ui_desktop="$HOME/.local/share/applications/brasa.desktop"
+ui_icon="$HOME/.local/share/icons/hicolor/scalable/apps/brasa.svg"
+leftovers() { find "$HOME/.local/bin" -name '.brasa.*' | grep -q .; }
 
 pin_tm "" ""
 out=$(pt ui-install 2>&1) && fail "ui-install: should refuse with nothing pinned" \
-  || { echo "$out" | grep -q 'no prebuilt brasa-ui pinned' && ok "ui-install: nothing pinned, says to build it" || fail "ui-install: message ($out)"; }
+  || { echo "$out" | grep -q 'no prebuilt brasa pinned' && ok "ui-install: nothing pinned, says to build it" || fail "ui-install: message ($out)"; }
 pin_tm 9.9.9 "$ui_sha"
+# The terminal screen of 2.2 (brasa-ui) is replaced by the window: installing removes it.
+printf '#!/bin/sh\n' > "$HOME/.local/bin/brasa-ui"
 q pt ui-install && [ -x "$ui_dest" ] && cmp -s "$ui_file" "$ui_dest" && ! leftovers \
-  && ok "ui-install: downloads the pinned brasa-ui into ~/.local/bin" || fail "ui-install: not installed right"
+  && ok "ui-install: downloads the pinned brasa into ~/.local/bin" || fail "ui-install: not installed right"
+[ ! -e "$HOME/.local/bin/brasa-ui" ] && ok "ui-install: removes the old terminal screen (brasa-ui)" || fail "ui-install: left brasa-ui"
+grep -qx "Exec=\"$WORK/pin/bin/tm\" ui" "$ui_desktop" 2>/dev/null && grep -qx 'Icon=brasa' "$ui_desktop" \
+  && grep -qx 'Type=Application' "$ui_desktop" && grep -qx 'Name=brasa' "$ui_desktop" \
+  && grep -qx 'StartupWMClass=brasa' "$ui_desktop" \
+  && ok "ui-install: adds brasa to the applications menu, opening through this tm" || fail "ui-install: menu entry ($(cat "$ui_desktop" 2>&1))"
+cmp -s "$REPO/ui/icons/brasa.svg" "$ui_icon" && ok "ui-install: installs the brasa icon" || fail "ui-install: icon missing"
 pt ui-install | grep -q 'already installed' && ok "ui-install: second run sees it is up to date" || fail "ui-install: downloaded again"
-pt doctor 2>/dev/null | grep -q "ok    brasa-ui (tm ui): $ui_dest" && ok "doctor: brasa-ui installed and pinned" || fail "doctor: brasa-ui not reported ok"
+pt doctor 2>/dev/null | grep -q "ok    brasa (tm ui): $ui_dest" && ok "doctor: brasa installed and pinned" || fail "doctor: brasa not reported ok"
 echo '# changed' >> "$ui_dest"
-pt doctor 2>/dev/null | grep -q 'brasa-ui differs from the pinned 9.9.9' && ok "doctor: notices a brasa-ui that differs from the pin" || fail "doctor: missed a changed brasa-ui"
+pt doctor 2>/dev/null | grep -q 'brasa differs from the pinned 9.9.9' && ok "doctor: notices a brasa that differs from the pin" || fail "doctor: missed a changed brasa"
 rm -f "$ui_dest"
 echo '# tampered' >> "$ui_file"
 out=$(pt ui-install 2>&1) && fail "ui-install: should refuse a file that does not match its SHA256" \
@@ -271,17 +282,20 @@ out=$(pt ui-install 2>&1) && fail "ui-install: should fail when the download fai
   || { echo "$out" | grep -q 'Download failed' && ! leftovers && ok "ui-install: a failed download leaves nothing" || fail "ui-install: failed download ($out)"; }
 printf '#!/bin/sh\necho riscv64\n' > "$WORK/bin/uname"; chmod +x "$WORK/bin/uname"
 out=$(PATH="$WORK/bin:$PATH" pt ui-install 2>&1) && fail "ui-install: should refuse an unknown CPU" \
-  || { echo "$out" | grep -q 'No prebuilt brasa-ui for riscv64' && ok "ui-install: unknown CPU, says to build it" || fail "ui-install: unknown CPU ($out)"; }
+  || { echo "$out" | grep -q 'No prebuilt brasa for riscv64' && ok "ui-install: unknown CPU, says to build it" || fail "ui-install: unknown CPU ($out)"; }
 rm -f "$WORK/bin/uname"
-# uninstall removes the downloaded file, but never a link someone put there (to a build, say).
+# uninstall removes the downloaded file and its menu entry, but never a link someone put there (to a build, say).
 printf '#!/bin/sh\n' > "$ui_dest"
 echo y | q pt uninstall
-[ ! -e "$ui_dest" ] && ok "uninstall: removes the downloaded brasa-ui" || fail "uninstall: kept brasa-ui"
+[ ! -e "$ui_dest" ] && [ ! -e "$ui_desktop" ] && [ ! -e "$ui_icon" ] \
+  && ok "uninstall: removes brasa, its menu entry and icon" || fail "uninstall: kept brasa files"
 ln -s "$WORK/bin/fake-ui" "$ui_dest"
 echo y | q pt uninstall
-[ -L "$ui_dest" ] && ok "uninstall: keeps a brasa-ui link it did not make" || fail "uninstall: removed a link it did not make"
+[ -L "$ui_dest" ] && ok "uninstall: keeps a brasa link it did not make" || fail "uninstall: removed a link it did not make"
 rm -f "$ui_dest"
 [ -L "$HOME/.local/bin/tm" ] && ok "ui-install tests left the real tm link alone" || { fail "tm link lost"; q tm link; }
+
+tmux kill-server 2>/dev/null
 
 # --- pre-push hook: no personal data or secrets in a push -------------------
 if command -v git >/dev/null; then
@@ -428,35 +442,21 @@ out=$(cd "$WORK" && tm create elsewhere 2>&1)
 echo "$out" | grep -q "starts in ~" && fail "create outside ~: warned anyway" || ok "create without DIR outside ~: no warning"
 tmux kill-server 2>/dev/null
 
-# --- ui: brasa-ui runs through this tm, in a terminal ------------------------
-# A fake brasa-ui logs what it got. script gives tm ui the terminal it asks for.
+# --- ui: the brasa window opens through this tm, on a desktop ---------------
+# A fake brasa logs what it got. tm ui starts it detached and returns: no terminal needed.
 printf '#!/bin/sh\necho "BRASA_TM=$BRASA_TM args=$#" > "%s/ui.log"\n' "$WORK" > "$WORK/bin/fake-ui"
 chmod +x "$WORK/bin/fake-ui"
-out=$(BRASA_UI="$WORK/bin/fake-ui" tm ui </dev/null 2>&1) && fail "ui: should refuse without a terminal" \
-  || { echo "$out" | grep -q 'needs a terminal' && ok "ui: refuses without a terminal" || fail "ui: no-terminal message ($out)"; }
-BRASA_UI="$WORK/bin/fake-ui" script -qec "'$REPO/bin/tm' ui" /dev/null >/dev/null 2>&1
-grep -qx "BRASA_TM=$REPO/bin/tm args=0" "$WORK/ui.log" 2>/dev/null && ok "ui: runs brasa-ui with BRASA_TM set to this tm" \
-  || fail "ui: fake brasa-ui not run right ($(cat "$WORK/ui.log" 2>/dev/null))"
-out=$(BRASA_UI="$WORK/nope" script -qec "'$REPO/bin/tm' ui" /dev/null 2>&1)
-echo "$out" | grep -q 'brasa-ui is not installed' && ok "ui: explains how to get brasa-ui when missing" || fail "ui: missing binary message ($out)"
-tm doctor 2>/dev/null | grep -q 'brasa-ui' && ok "doctor: reports brasa-ui" || fail "doctor: no brasa-ui line"
-
-# The real interface, when "make ui" built it: its screen, n (create through tm) and q.
-ui_real="$REPO/ui/target/release/brasa-ui"
-if [ -x "$ui_real" ] && "$ui_real" --version >/dev/null 2>&1; then
-  q tm create uilisted
-  tmux new-session -d -s uiscreen -x 120 -y 30 "BRASA_TM='$REPO/bin/tm' '$ui_real'"
-  screen() { tmux capture-pane -p -t =uiscreen: 2>/dev/null; }
-  wait_for 'screen | grep -q "Sessions"' && ok "ui: brasa-ui draws its screen" || fail "ui: no screen ($(screen | head -3))"
-  wait_for 'screen | grep -q uilisted' && ok "ui: lists the sessions" || fail "ui: session missing from the list"
-  tmux send-keys -t =uiscreen: n; tmux send-keys -t =uiscreen: -l made-by-ui; tmux send-keys -t =uiscreen: Enter Enter
-  wait_for 'tmux has-session -t =made-by-ui 2>/dev/null' && ok "ui: n creates a session through tm" || fail "ui: n did not create ($(screen | tail -2))"
-  tmux send-keys -t =uiscreen: q
-  wait_for '! tmux has-session -t =uiscreen 2>/dev/null' && ok "ui: q quits" || fail "ui: q did not quit"
-  q tm kill uilisted; q tm kill made-by-ui
-else
-  echo "skip - brasa-ui not built (make ui): its screen tests did not run"
-fi
+out=$(env -u DISPLAY -u WAYLAND_DISPLAY BRASA_UI="$WORK/bin/fake-ui" tm ui 2>&1) && fail "ui: should refuse without a desktop" \
+  || { echo "$out" | grep -q 'needs a desktop' && [ ! -e "$WORK/ui.log" ] && ok "ui: refuses without a desktop (over SSH, say)" || fail "ui: no-desktop message ($out)"; }
+DISPLAY=:99 BRASA_UI="$WORK/bin/fake-ui" tm ui </dev/null >/dev/null 2>&1 && ok "ui: returns at once, with no terminal" || fail "ui: failed with a desktop"
+wait_for "grep -qx 'BRASA_TM=$REPO/bin/tm args=0' '$WORK/ui.log' 2>/dev/null" && ok "ui: starts brasa with BRASA_TM set to this tm" \
+  || fail "ui: fake brasa not run right ($(cat "$WORK/ui.log" 2>/dev/null))"
+out=$(DISPLAY=:99 BRASA_UI="$WORK/nope" tm ui 2>&1)
+echo "$out" | grep -q 'brasa is not installed' && ok "ui: explains how to get brasa when missing" || fail "ui: missing binary message ($out)"
+# Installed, missing or outdated: whichever it is here, doctor has a line about it.
+tm doctor 2>/dev/null | grep -qE 'brasa (\(tm ui\)|not installed|differs)' && ok "doctor: reports brasa" || fail "doctor: no brasa line"
+# The real window is tested by "make ui-smoke" (ui/smoke.sh): it needs a display (Xvfb) and OpenGL,
+# which the test containers do not have.
 
 # --- tmux.conf ---------------------------------------------------------------
 grep -q "^set -g @continuum-boot 'on'" "$REPO/tmux.conf" \

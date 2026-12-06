@@ -3,3 +3,4 @@
 /dist/
 # Local roadmap and private notes: never published.
 /MELHORIAS.md
+# Written by the Tauri build on every compile (from ui/commands.txt).

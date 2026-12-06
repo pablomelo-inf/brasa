@@ -1,14 +1,19 @@
 [package]
-name = "brasa-ui"
-version = "2.2.1"
+name = "brasa"
+version = "3.0.0"
 edition = "2024"
-description = "Terminal interface to manage brasa (tmux) sessions"
+description = "brasa: a window to manage your tmux sessions"
 license = "Apache-2.0"
 publish = false
 
 [dependencies]
-# Only what the interface uses: no calendar or extra widgets.
-ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "std", "layout-cache"] }
+# egui draws the whole window itself (fonts built in): no WebKit, GTK or other system toolkit.
+# X11/Wayland and OpenGL are loaded at run time from what every Linux desktop has.
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
+
+[dev-dependencies]
+# Drives the real interface in tests (clicks, keys, text) without a screen.
+egui_kittest = "0.38"
 
 [profile.release]
 strip = true

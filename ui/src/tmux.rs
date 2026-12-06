@@ -1,8 +1,10 @@
 //! Reads sessions straight from tmux and runs every action through the `tm` engine (bin/tm),
-//! so the rules live in one place: brasa-ui only shows them.
+//! so the rules live in one place: the window only shows them.
 
 use std::env;
-use std::process::Command;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::UNIX_EPOCH;
 
 /// One tmux session, as the list shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,11 +89,30 @@ pub fn engine() -> String {
         .unwrap_or_else(|| "tm".to_string())
 }
 
+/// When the last save was written (seconds since 1970), from resurrect's "last" link, as tm finds it.
+pub fn last_save() -> Option<u64> {
+    let data = env::var("XDG_DATA_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var("HOME")
+                .ok()
+                .map(|h| PathBuf::from(h).join(".local/share"))
+        })?;
+    let meta = std::fs::metadata(data.join("tmux/resurrect/last")).ok()?;
+    meta.modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
 /// Runs `tm ARGS` and returns the last line it printed, for the status bar.
 pub fn run_tm(args: &[String]) -> Result<String, String> {
     let out = Command::new(engine())
         .args(args)
-        .stdin(std::process::Stdio::null())
+        .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("could not run {}: {e}", engine()))?;
     let text = |b: &[u8]| {

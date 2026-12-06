@@ -6,7 +6,7 @@
 # shellcheck disable=SC2015,SC2088 # SC2088: "~" appears only in messages shown to the user
 set -uo pipefail
 
-TM_VERSION=2.2.1
+TM_VERSION=3.0.0
 REPO=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)
 
 # Audited plugin commits (they run code on every tmux start). To update: review the upstream diff, then change them here.
@@ -14,11 +14,11 @@ TPM_SHA=e261deb1b47614eed3400089ce7197dc68acc4eb
 RESURRECT_SHA=cff343cf9e81983d3da0c8562b01616f12e8d548
 CONTINUUM_SHA=0698e8f4b17d6454c71bf5212895ec055c578da0
 
-# brasa-ui (tm ui), the static binaries the release workflow publishes. Pinned like the plugins: a version and
+# The brasa window (tm ui), the binaries the release workflow publishes. Pinned like the plugins: a version and
 # each file's SHA256, so a download that changed is refused. Empty until a release is pinned: "make ui-pin VERSION=x.y.z".
-UI_VERSION=2.2.0
-UI_SHA256_X86_64=d144defda0daa9309e6e9a14c8732c5b2b84fc13608cb1bd924fb2290eacc7a3
-UI_SHA256_AARCH64=09d01f14b9ea26ed39eb48a09c61f80ca81dea7026d764a172bba1737fa92b3c
+UI_VERSION=
+UI_SHA256_X86_64=
+UI_SHA256_AARCH64=
 UI_BASE=https://github.com/pablomelo-inf/brasa/releases/download
 
 PLUGINS=$HOME/.tmux/plugins
@@ -26,7 +26,11 @@ RESURRECT=$PLUGINS/tmux-resurrect
 SAVES=${XDG_DATA_HOME:-$HOME/.local/share}/tmux/resurrect
 UNIT=$HOME/.config/systemd/user/tmux.service
 BIN=$HOME/.local/bin
-UI_INSTALLED=$BIN/brasa-ui
+UI_INSTALLED=$BIN/brasa
+# The terminal screen of 2.2, replaced by the window: removed when the window is installed.
+UI_OLD=$BIN/brasa-ui
+UI_DESKTOP=${XDG_DATA_HOME:-$HOME/.local/share}/applications/brasa.desktop
+UI_ICON=${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps/brasa.svg
 COMP_BASH=${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions/tm
 COMP_ZSH=${XDG_DATA_HOME:-$HOME/.local/share}/zsh/site-functions/_tm
 COMP_FISH=${XDG_CONFIG_HOME:-$HOME/.config}/fish/completions/tm.fish
@@ -39,8 +43,8 @@ COMMANDS=(
   "attach|NAME [DIR]|Attach, creating the session (in DIR) if missing; inside tmux it switches"
   "create|NAME [DIR]|Create a session without attaching"
   "pick||Choose a session with fzf and attach (also: tm with no arguments)"
-  "ui||Manage sessions in a screen with preview and keys (brasa-ui, preview)"
-  "ui-install||Download brasa-ui for this machine (checked against its pinned SHA256)"
+  "ui||Open the brasa window: sessions with preview, one click per action"
+  "ui-install||Download the brasa window for this machine (checked against its pinned SHA256)"
   "open|[--all] [NAME...]|Open sessions in terminal tabs (default: every free one)"
   "detach|NAME|Detach its clients, keep the session running"
   "rename|OLD NEW|Rename a session"
@@ -146,14 +150,14 @@ cmd_pick() {
   cmd_attach "$s"
 }
 
-# brasa-ui, the interface: BRASA_UI if set (then only that one), else brasa-ui in PATH, else the one "make ui" built.
+# The brasa window: BRASA_UI if set (then only that one), else brasa in PATH, else the one "make ui" built.
 ui_bin() {
   if [ -n "${BRASA_UI:-}" ]; then
     [ -x "$BRASA_UI" ] && echo "$BRASA_UI"
     return
   fi
   local b
-  for b in "$(command -v brasa-ui 2>/dev/null)" "$UI_INSTALLED" "$REPO/ui/target/release/brasa-ui"; do
+  for b in "$(command -v brasa 2>/dev/null)" "$UI_INSTALLED" "$REPO/ui/target/release/brasa"; do
     [ -n "$b" ] && [ -x "$b" ] && { echo "$b"; return 0; }
   done
   return 1
@@ -161,11 +165,14 @@ ui_bin() {
 
 cmd_ui() {
   need_tmux
-  [ -t 0 ] && [ -t 1 ] || die "tm ui needs a terminal. In scripts use the commands: tm help"
+  [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] \
+    || die "tm ui opens a window, so it needs a desktop session (not SSH). Here use the commands: tm ls, tm pick, tm help"
   local b
-  b=$(ui_bin) || die "brasa-ui is not installed. Get it: tm ui-install   (or build it: make -C \"$REPO\" ui). Or pick with: tm pick"
-  # The interface runs every action through this same tm, so both always agree.
-  BRASA_TM="$REPO/bin/tm" exec "$b"
+  b=$(ui_bin) || die "brasa is not installed. Get it: tm ui-install   (or build it: make -C \"$REPO\" ui)"
+  # Detached from this shell: the window outlives the terminal it was opened from.
+  # It runs every action through this same tm, so both always agree.
+  BRASA_TM="$REPO/bin/tm" setsid -f "$b" </dev/null >/dev/null 2>&1 || die "Could not start $b"
+  echo "brasa opened."
 }
 
 ui_arch() {
@@ -182,32 +189,57 @@ ui_pinned_sha() {
   esac
 }
 sha_of() { sha256sum < "$1" | cut -d' ' -f1; }
+# A file tm put there itself (a download), not a link someone made (to a build, say): only those are tm's to replace or remove.
+own_file() { [ -f "$1" ] && [ ! -L "$1" ]; }
+# The downloaded window no longer matches the pin of this tm (a newer one was pinned, or it was changed).
+ui_outdated() { own_file "$UI_INSTALLED" && [ -n "$UI_VERSION" ] && [ "$(sha_of "$UI_INSTALLED")" != "$(ui_pinned_sha)" ]; }
+
+# The applications menu entry and its icon. Exec goes through this tm, like "tm ui" from a terminal.
+ui_menu() {
+  mkdir -p "${UI_DESKTOP%/*}" "${UI_ICON%/*}" || return 1
+  cp -- "$REPO/ui/icons/brasa.svg" "$UI_ICON" || return 1
+  cat > "$UI_DESKTOP" <<EOF
+[Desktop Entry]
+Type=Application
+Name=brasa
+Comment=Manage your tmux sessions
+Exec="$REPO/bin/tm" ui
+Icon=brasa
+Terminal=false
+Categories=Utility;System;
+StartupWMClass=brasa
+Keywords=tmux;terminal;session;
+EOF
+}
 
 cmd_ui_install() {
   local how="Build it instead (needs docker): make -C \"$REPO\" ui"
-  [ -n "$UI_VERSION" ] || die "This tm has no prebuilt brasa-ui pinned yet. $how"
+  [ -n "$UI_VERSION" ] || die "This tm has no prebuilt brasa pinned yet. $how"
   local arch sha
-  arch=$(ui_arch) || die "No prebuilt brasa-ui for $(uname -m). $how"
+  arch=$(ui_arch) || die "No prebuilt brasa for $(uname -m). $how"
   sha=$(ui_pinned_sha)
-  [ -n "$sha" ] || die "No prebuilt brasa-ui for $arch is pinned in this tm. $how"
-  if [ -f "$UI_INSTALLED" ] && [ "$(sha_of "$UI_INSTALLED")" = "$sha" ]; then
-    echo "brasa-ui $UI_VERSION is already installed: $UI_INSTALLED"
+  [ -n "$sha" ] || die "No prebuilt brasa for $arch is pinned in this tm. $how"
+  if own_file "$UI_INSTALLED" && [ "$(sha_of "$UI_INSTALLED")" = "$sha" ]; then
+    ui_menu
+    echo "brasa $UI_VERSION is already installed: $UI_INSTALLED"
     return 0
   fi
   command -v curl >/dev/null || die "curl is not installed (sudo apt install curl)."
   mkdir -p "$BIN" || exit 1
-  local url=$UI_BASE/v$UI_VERSION/brasa-ui-$arch-linux tmp
+  local url=$UI_BASE/v$UI_VERSION/brasa-$arch-linux tmp
   # Downloaded next to its place, so the final mv is atomic; removed on any failure.
-  tmp=$(mktemp "$BIN/.brasa-ui.XXXXXX") || exit 1
+  tmp=$(mktemp "$BIN/.brasa.XXXXXX") || exit 1
   # file: only for the tests (a local fake release); redirects (GitHub sends one) must stay on https.
   if ! curl -fsSL --proto '=https,file' --proto-redir '=https' -o "$tmp" "$url"; then
     rm -f -- "$tmp"; die "Download failed: $url"
   fi
   if [ "$(sha_of "$tmp")" != "$sha" ]; then
-    rm -f -- "$tmp"; die "The brasa-ui at $url does not match its pinned SHA256. Not installed."
+    rm -f -- "$tmp"; die "The brasa at $url does not match its pinned SHA256. Not installed."
   fi
   chmod 755 "$tmp" && mv -f -- "$tmp" "$UI_INSTALLED" || { rm -f -- "$tmp"; die "Could not install $UI_INSTALLED"; }
-  echo "Installed $UI_INSTALLED (brasa-ui $UI_VERSION, SHA256 checked). Run: tm ui"
+  own_file "$UI_OLD" && rm -f -- "$UI_OLD" && echo "Removed the old terminal screen: $UI_OLD"
+  ui_menu || echo "Could not add brasa to the applications menu; 'tm ui' still opens it."
+  echo "Installed $UI_INSTALLED (brasa $UI_VERSION, SHA256 checked). Open it from the menu or with: tm ui"
 }
 
 # Which terminal opens the tabs: TM_TERMINAL, else the one tm runs in, else the first installed.
@@ -445,7 +477,7 @@ cmd_setup() {
   done
   echo "== ui-install =="
   # Optional: every command works without it, so a failure here (offline, no build for this CPU...) only warns.
-  "$REPO/bin/tm" ui-install || echo "Skipped brasa-ui (tm ui); the commands work without it. Later: tm ui-install"
+  "$REPO/bin/tm" ui-install || echo "Skipped the brasa window (tm ui); the commands work without it. Later: tm ui-install"
   echo "Done. Open a new terminal and use: tm attach NAME"
 }
 
@@ -459,10 +491,10 @@ after_update() {
   if [ -L "$BIN/tm" ]; then "$REPO/bin/tm" link >/dev/null; fi
   if [ -d "$PLUGINS/tpm" ] && ! plugins_pinned; then echo "== plugins (pinned commits changed) =="; cmd_plugins; fi
   if [ -f "$UNIT" ] && ! render_unit | cmp -s - "$UNIT"; then echo "== boot (tmux.service changed) =="; cmd_boot; fi
-  # Only a brasa-ui that ui-install put there (a file, not a link to a build) follows the new pin.
-  if [ -f "$UI_INSTALLED" ] && [ ! -L "$UI_INSTALLED" ] && [ -n "$UI_VERSION" ] && [ "$(sha_of "$UI_INSTALLED")" != "$(ui_pinned_sha)" ]; then
-    echo "== ui-install (brasa-ui changed) =="
-    "$REPO/bin/tm" ui-install || echo "brasa-ui not updated; the commands work without it. Later: tm ui-install"
+  # Only a window ui-install put there follows the new pin; the 2.2 terminal screen is replaced by it.
+  if ui_outdated || own_file "$UI_OLD"; then
+    echo "== ui-install (brasa changed) =="
+    "$REPO/bin/tm" ui-install || echo "brasa not updated; the commands work without it. Later: tm ui-install"
   fi
   if command -v tmux >/dev/null && tmux has-session 2>/dev/null && [ -e "$HOME/.tmux.conf" ]; then
     tmux source-file "$HOME/.tmux.conf" && echo "Config reloaded in the running tmux."
@@ -503,10 +535,10 @@ cmd_doctor() {
   else warn "no wl-copy/xclip/xsel: mouse copies stay inside tmux (see README, Copy & paste)"; fi
   command -v fzf >/dev/null && good "fzf (tm pick)" || warn "fzf not installed: 'tm' alone shows the help instead of a picker"
   local ui
-  if ! ui=$(ui_bin); then warn "brasa-ui not installed: 'tm ui' unavailable (tm ui-install)"
-  elif [ "$ui" = "$UI_INSTALLED" ] && [ -n "$UI_VERSION" ] && [ "$(sha_of "$ui")" != "$(ui_pinned_sha)" ]; then
-    warn "brasa-ui differs from the pinned $UI_VERSION: tm ui-install"
-  else good "brasa-ui (tm ui): $ui"; fi
+  if ! ui=$(ui_bin); then warn "brasa not installed: 'tm ui' unavailable (tm ui-install)"
+  elif [ "$ui" = "$UI_INSTALLED" ] && ui_outdated; then
+    warn "brasa differs from the pinned $UI_VERSION: tm ui-install"
+  else good "brasa (tm ui): $ui"; fi
   local t; t=$(pick_terminal) && good "terminal for tm open: ${t##*/}" || warn "no terminal for tm open (set TM_TERMINAL)"
   [ $bad = 0 ] && echo "All good." || echo "Fix the FAIL lines above."
   return $bad
@@ -514,7 +546,7 @@ cmd_doctor() {
 
 cmd_uninstall() {
   local r
-  read -r -p "Undo setup (boot service, ~/.tmux.conf link, tm command, brasa-ui)? Running sessions keep running. [y/N] " r
+  read -r -p "Undo setup (boot service, ~/.tmux.conf link, tm command, brasa window)? Running sessions keep running. [y/N] " r
   [ "$r" = y ] || { echo "Cancelled."; return 0; }
   if [ -f "$UNIT" ]; then
     command -v systemctl >/dev/null && systemctl --user disable tmux.service 2>/dev/null
@@ -529,8 +561,10 @@ cmd_uninstall() {
   for f in "$BIN/tm:$REPO/bin/tm" "$COMP_BASH:$REPO/completions/tm.bash" "$COMP_ZSH:$REPO/completions/_tm" "$COMP_FISH:$REPO/completions/tm.fish"; do
     links_to "${f%%:*}" "${f#*:}" && rm -f -- "${f%%:*}" && echo "Removed ${f%%:*}"
   done
-  # The file ui-install downloaded; a link (to a build, say) is someone else's.
-  [ -f "$UI_INSTALLED" ] && [ ! -L "$UI_INSTALLED" ] && rm -f -- "$UI_INSTALLED" && echo "Removed $UI_INSTALLED"
+  # What ui-install put there; a link (to a build, say) is someone else's.
+  for f in "$UI_INSTALLED" "$UI_OLD" "$UI_DESKTOP" "$UI_ICON"; do
+    own_file "$f" && rm -f -- "$f" && echo "Removed $f"
+  done
   echo "Kept (delete by hand if you want): plugins in $PLUGINS, saved sessions in $SAVES, and this repo."
 }
 

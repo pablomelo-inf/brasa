@@ -1,7 +1,7 @@
 name: Release
 
 # A tag vX.Y.Z (equal to TM_VERSION in bin/tm and the version in ui/Cargo.toml) publishes a GitHub release
-# with the static brasa-ui for x86_64 and aarch64 and their SHA256SUMS. Then pin it in bin/tm, so
+# with the brasa window for x86_64 and aarch64 and their SHA256SUMS. Then pin it in bin/tm, so
 # "tm ui-install" downloads exactly those files: make ui-pin VERSION=X.Y.Z, review, commit.
 # First the whole CI (tests, lint, audit with trivy) on the tagged commit: nothing is built or published unless it passes.
 # No third-party actions: only checkout (pinned) and the gh CLI that the runners ship.
@@ -37,7 +37,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: The tag must match tm and brasa-ui
+      - name: The tag must match tm and the window
         run: |
           v=${GITHUB_REF_NAME#v}
           tm=$(sed -n 's/^TM_VERSION=//p' bin/tm)
@@ -54,7 +54,7 @@ jobs:
 
   build:
     # Each CPU on its own runner: native builds, no cross-compiler to trust.
-    name: Build brasa-ui (${{ matrix.arch }})
+    name: Build brasa (${{ matrix.arch }})
     needs: draft
     strategy:
       fail-fast: true
@@ -72,19 +72,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Static brasa-ui (musl), same as "make ui-release"
+      - name: The window (Ubuntu 22.04 toolchain), same as "make ui-release"
         run: make --no-print-directory ui-release
-      - name: It runs, and in a distro with no glibc at all
+      - name: The released file opens headless and lists the sessions of a throwaway tmux
         env:
           ARCH: ${{ matrix.arch }}
-        run: |
-          "./dist/brasa-ui-$ARCH-linux" --version
-          docker run --rm -v "$PWD/dist:/d:ro" alpine@sha256:00bf191114badd78fb4f7e6bf660e95a73979d7c7dffe2a36b4a089ccbc017c8 "/d/brasa-ui-$ARCH-linux" --version
+        run: make --no-print-directory ui-smoke BIN="dist/brasa-$ARCH-linux"
       - name: Upload to the draft release
         env:
           GH_TOKEN: ${{ github.token }}
           ARCH: ${{ matrix.arch }}
-        run: gh release upload "$GITHUB_REF_NAME" "dist/brasa-ui-$ARCH-linux"
+        run: gh release upload "$GITHUB_REF_NAME" "dist/brasa-$ARCH-linux"
 
   publish:
     name: SHA256SUMS and publish
@@ -100,8 +98,8 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           mkdir dl && cd dl
-          gh release download "$GITHUB_REF_NAME" --pattern 'brasa-ui-*'
-          sha256sum brasa-ui-* > SHA256SUMS
+          gh release download "$GITHUB_REF_NAME" --pattern 'brasa-*'
+          sha256sum brasa-* > SHA256SUMS
           cat SHA256SUMS
           gh release upload "$GITHUB_REF_NAME" SHA256SUMS
           gh release edit "$GITHUB_REF_NAME" --draft=false

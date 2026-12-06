@@ -2,7 +2,7 @@
 
 .DEFAULT_GOAL := help
 DIR := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
-.PHONY: help setup test docker-test audit lint ui ui-test ui-release ui-pin hooks
+.PHONY: help setup test docker-test audit lint ui ui-test ui-smoke ui-release ui-pin hooks
 
 help:
 	@echo "make setup        Install everything: tmux, config, the tm command, plugins, boot service"
@@ -10,10 +10,11 @@ help:
 	@echo "make docker-test  Run the tests in clean Ubuntu 22.04 and 24.04 containers (UBUNTU=24.04 for one)"
 	@echo "make audit        Security checks, same as CI (secrets, Actions, Dockerfile, CVEs)"
 	@echo "make lint         shellcheck, markdownlint and the systemd unit, same as CI"
-	@echo "make ui           Build the brasa-ui interface (Rust, in docker): ui/target/release/brasa-ui"
-	@echo "make ui-test      fmt check, clippy and tests of brasa-ui (in docker)"
-	@echo "make ui-release   Static brasa-ui for this machine's CPU, as released: dist/brasa-ui-ARCH-linux"
-	@echo "make ui-pin VERSION=x.y.z  Pin a published release's brasa-ui (version + SHA256) in bin/tm"
+	@echo "make ui           Build the brasa window (egui, in docker): ui/target/release/brasa"
+	@echo "make ui-test      Tests of the window: fmt, clippy, unit and interface tests (in docker)"
+	@echo "make ui-smoke     Open the built window headless against a throwaway tmux and check it lists the sessions"
+	@echo "make ui-release   The window for this machine's CPU, as released: dist/brasa-ARCH-linux"
+	@echo "make ui-pin VERSION=x.y.z  Pin a published release's window (version + SHA256) in bin/tm"
 	@echo "make hooks        Enable the git hooks of this repo (pre-push: no personal data or secrets in a push)"
 	@echo "Session commands: bin/tm help (after setup, just: tm help)"
 
@@ -40,7 +41,7 @@ hooks:
 ui:
 	@"$(DIR)/ui/cargo.sh" build --release --locked
 
-# Static (musl): no glibc version to match, so one file runs on every distro. CI builds each CPU on its own runner.
+# Built in the Ubuntu 22.04 toolchain: runs there and on newer distros. CI builds each CPU on its own runner.
 ui-release:
 	@"$(DIR)/ui/release.sh"
 
@@ -51,6 +52,10 @@ ui-test:
 	@"$(DIR)/ui/cargo.sh" fmt --check
 	@"$(DIR)/ui/cargo.sh" clippy --all-targets --locked -- -D warnings
 	@"$(DIR)/ui/cargo.sh" test --locked
+
+# BIN=path picks another build (the release one, say); it must be inside the repo, which the container sees as /repo.
+ui-smoke:
+	@"$(DIR)/ui/toolchain.sh" bash -c 'cd /repo && ui/smoke.sh $(if $(BIN),"/repo/$(BIN)")'
 
 # Older versions had a "tm" alias that ran make with the command as a target ("tm attach work").
 # Those calls land here: point to the new tm once, instead of a cryptic "No rule to make target".
