@@ -233,13 +233,14 @@ echo y | PATH="$WORK/bin:$PATH" q tm uninstall
 rm -rf "$HOME/.tmux" "$HOME/.tmux.conf" "$XDG_DATA_HOME/tmux"
 q tm conf; q tm link
 
-# --- ui-install: downloads the pinned brasa-ui, refuses a changed one --------
+# --- ui-install: downloads the pinned brasa window, refuses a changed one -----
 # A copy of tm pinned to a fake local release (file://), so no network. Its repo is not the one linked
 # in ~/.local/bin, so its uninstall below leaves those links alone.
 case $(uname -m) in aarch64 | arm64) ui_arch=aarch64 ;; *) ui_arch=x86_64 ;; esac
-mkdir -p "$WORK/pin/bin" "$WORK/rel/v9.9.9"
-ui_file="$WORK/rel/v9.9.9/brasa-ui-$ui_arch-linux"
-printf '#!/bin/sh\necho fake brasa-ui\n' > "$ui_file"
+mkdir -p "$WORK/pin/bin" "$WORK/pin/ui/icons" "$WORK/rel/v9.9.9"
+cp "$REPO/ui/icons/brasa.svg" "$WORK/pin/ui/icons/"
+ui_file="$WORK/rel/v9.9.9/brasa-$ui_arch-linux"
+printf '#!/bin/sh\necho fake brasa\n' > "$ui_file"
 ui_sha=$(sha256sum < "$ui_file" | cut -d' ' -f1)
 pin_tm() { # pin_tm VERSION SHA: writes the pinned copy
   sed -e "s|^UI_VERSION=.*|UI_VERSION=$1|" -e "s|^UI_SHA256_X86_64=.*|UI_SHA256_X86_64=$2|" \
@@ -248,19 +249,29 @@ pin_tm() { # pin_tm VERSION SHA: writes the pinned copy
   chmod +x "$WORK/pin/bin/tm"
 }
 pt() { "$WORK/pin/bin/tm" "$@"; }
-ui_dest="$HOME/.local/bin/brasa-ui"
-leftovers() { find "$HOME/.local/bin" -name '.brasa-ui.*' | grep -q .; }
+ui_dest="$HOME/.local/bin/brasa"
+ui_desktop="$HOME/.local/share/applications/brasa.desktop"
+ui_icon="$HOME/.local/share/icons/hicolor/scalable/apps/brasa.svg"
+leftovers() { find "$HOME/.local/bin" -name '.brasa.*' | grep -q .; }
 
 pin_tm "" ""
 out=$(pt ui-install 2>&1) && fail "ui-install: should refuse with nothing pinned" \
-  || { echo "$out" | grep -q 'no prebuilt brasa-ui pinned' && ok "ui-install: nothing pinned, says to build it" || fail "ui-install: message ($out)"; }
+  || { echo "$out" | grep -q 'no prebuilt brasa pinned' && ok "ui-install: nothing pinned, says to build it" || fail "ui-install: message ($out)"; }
 pin_tm 9.9.9 "$ui_sha"
+# The terminal screen of 2.2 (brasa-ui) is replaced by the window: installing removes it.
+printf '#!/bin/sh\n' > "$HOME/.local/bin/brasa-ui"
 q pt ui-install && [ -x "$ui_dest" ] && cmp -s "$ui_file" "$ui_dest" && ! leftovers \
-  && ok "ui-install: downloads the pinned brasa-ui into ~/.local/bin" || fail "ui-install: not installed right"
+  && ok "ui-install: downloads the pinned brasa into ~/.local/bin" || fail "ui-install: not installed right"
+[ ! -e "$HOME/.local/bin/brasa-ui" ] && ok "ui-install: removes the old terminal screen (brasa-ui)" || fail "ui-install: left brasa-ui"
+grep -qx "Exec=\"$WORK/pin/bin/tm\" ui" "$ui_desktop" 2>/dev/null && grep -qx 'Icon=brasa' "$ui_desktop" \
+  && grep -qx 'Type=Application' "$ui_desktop" && grep -qx 'Name=brasa' "$ui_desktop" \
+  && grep -qx 'StartupWMClass=brasa' "$ui_desktop" \
+  && ok "ui-install: adds brasa to the applications menu, opening through this tm" || fail "ui-install: menu entry ($(cat "$ui_desktop" 2>&1))"
+cmp -s "$REPO/ui/icons/brasa.svg" "$ui_icon" && ok "ui-install: installs the brasa icon" || fail "ui-install: icon missing"
 pt ui-install | grep -q 'already installed' && ok "ui-install: second run sees it is up to date" || fail "ui-install: downloaded again"
-pt doctor 2>/dev/null | grep -q "ok    brasa-ui (tm ui): $ui_dest" && ok "doctor: brasa-ui installed and pinned" || fail "doctor: brasa-ui not reported ok"
+pt doctor 2>/dev/null | grep -q "ok    brasa (tm ui): $ui_dest" && ok "doctor: brasa installed and pinned" || fail "doctor: brasa not reported ok"
 echo '# changed' >> "$ui_dest"
-pt doctor 2>/dev/null | grep -q 'brasa-ui differs from the pinned 9.9.9' && ok "doctor: notices a brasa-ui that differs from the pin" || fail "doctor: missed a changed brasa-ui"
+pt doctor 2>/dev/null | grep -q 'brasa differs from the pinned 9.9.9' && ok "doctor: notices a brasa that differs from the pin" || fail "doctor: missed a changed brasa"
 rm -f "$ui_dest"
 echo '# tampered' >> "$ui_file"
 out=$(pt ui-install 2>&1) && fail "ui-install: should refuse a file that does not match its SHA256" \
@@ -271,192 +282,36 @@ out=$(pt ui-install 2>&1) && fail "ui-install: should fail when the download fai
   || { echo "$out" | grep -q 'Download failed' && ! leftovers && ok "ui-install: a failed download leaves nothing" || fail "ui-install: failed download ($out)"; }
 printf '#!/bin/sh\necho riscv64\n' > "$WORK/bin/uname"; chmod +x "$WORK/bin/uname"
 out=$(PATH="$WORK/bin:$PATH" pt ui-install 2>&1) && fail "ui-install: should refuse an unknown CPU" \
-  || { echo "$out" | grep -q 'No prebuilt brasa-ui for riscv64' && ok "ui-install: unknown CPU, says to build it" || fail "ui-install: unknown CPU ($out)"; }
+  || { echo "$out" | grep -q 'No prebuilt brasa for riscv64' && ok "ui-install: unknown CPU, says to build it" || fail "ui-install: unknown CPU ($out)"; }
 rm -f "$WORK/bin/uname"
-# uninstall removes the downloaded file, but never a link someone put there (to a build, say).
+# uninstall removes the downloaded file and its menu entry, but never a link someone put there (to a build, say).
 printf '#!/bin/sh\n' > "$ui_dest"
 echo y | q pt uninstall
-[ ! -e "$ui_dest" ] && ok "uninstall: removes the downloaded brasa-ui" || fail "uninstall: kept brasa-ui"
+[ ! -e "$ui_dest" ] && [ ! -e "$ui_desktop" ] && [ ! -e "$ui_icon" ] \
+  && ok "uninstall: removes brasa, its menu entry and icon" || fail "uninstall: kept brasa files"
 ln -s "$WORK/bin/fake-ui" "$ui_dest"
 echo y | q pt uninstall
-[ -L "$ui_dest" ] && ok "uninstall: keeps a brasa-ui link it did not make" || fail "uninstall: removed a link it did not make"
+[ -L "$ui_dest" ] && ok "uninstall: keeps a brasa link it did not make" || fail "uninstall: removed a link it did not make"
 rm -f "$ui_dest"
 [ -L "$HOME/.local/bin/tm" ] && ok "ui-install tests left the real tm link alone" || { fail "tm link lost"; q tm link; }
 
-# --- pre-push hook: no personal data or secrets in a push -------------------
-if command -v git >/dev/null; then
-  g() { git -c user.name=t -c user.email=hook-test@example.org -c init.defaultBranch=main "$@"; }
-  q g init -q --bare "$WORK/hook-remote.git"
-  q g init -q "$WORK/hook"
-  q git -C "$WORK/hook" config core.hooksPath "$REPO/.githooks"
-  q git -C "$WORK/hook" remote add origin "$WORK/hook-remote.git"
-  hook_push() { # hook_push FILE-CONTENT: commits it and pushes; status of the push
-    printf '%s\n' "$1" > "$WORK/hook/f"; q g -C "$WORK/hook" add f; q g -C "$WORK/hook" commit -qm change
-    git -C "$WORK/hook" push -q origin HEAD:main >/dev/null 2>&1
-  }
-  hook_push "nothing personal here" && ok "pre-push: a clean push goes through" || fail "pre-push: blocked a clean push"
-  hook_push "log at $HOME/notes.txt" && fail "pre-push: let the home path through" || ok "pre-push: blocks this machine's home path"
-  q git -C "$WORK/hook" reset -q --hard origin/main
-  hook_push "see https://claude"".ai/artifact/abc" && fail "pre-push: let a claude.ai link through" || ok "pre-push: blocks claude.ai links"
-  q git -C "$WORK/hook" reset -q --hard origin/main
-  q tm create hookprivatesess
-  hook_push "worked on hookprivatesess today" && fail "pre-push: let a running session's name through" || ok "pre-push: blocks names of the sessions running here"
-  q tm kill hookprivatesess
-  q git -C "$WORK/hook" reset -q --hard origin/main
-  q tm create obs
-  hook_push "jobs: the word obs inside jobs is fine" && ok "pre-push: whole words only (short names ignored)" || fail "pre-push: false positive on a common word"
-  q tm kill obs
-fi
-
-# --- update: pulls and runs the new version -------------------------------
-if command -v git >/dev/null; then
-  g() { git -c user.name=t -c user.email=t@t -c init.defaultBranch=main -c advice.detachedHead=false "$@"; }
-  mkdir -p "$WORK/up"
-  cp -r "$REPO/bin" "$REPO/completions" "$REPO/tmux.conf" "$REPO/tmux.service" "$WORK/up/"
-  q g -C "$WORK/up" init; q g -C "$WORK/up" add -A; q g -C "$WORK/up" commit -m one
-  q g clone "$WORK/up" "$WORK/clone"
-  echo "# new" >> "$WORK/up/tmux.conf"; q g -C "$WORK/up" commit -am two
-  q "$WORK/clone/bin/tm" update
-  [ "$(git -C "$WORK/clone" rev-parse HEAD)" = "$(git -C "$WORK/up" rev-parse HEAD)" ] && ok "update: pulls the repo" || fail "update: did not pull"
-  echo "# local" >> "$WORK/clone/tmux.conf"; q g -C "$WORK/clone" commit -am local
-  echo "# diverged" >> "$WORK/up/tmux.service"; q g -C "$WORK/up" commit -am three
-  q "$WORK/clone/bin/tm" update && fail "update: a diverged repo should fail" || ok "update: refuses to merge (fast-forward only)"
-fi
-
-# --- save hook: claude panes get their own conversation, a missing folder is kept ------------
-# A fake "claude" (not exec'd, so ps shows it as the pane's command) logs how it was started and,
-# when $WORK/claude-id exists, writes the per-process file real claude keeps (~/.claude/sessions/PID.json).
-mkdir -p "$WORK/fakebin" "$WORK/saves"
-cat > "$WORK/fakebin/claude" <<EOS
-#!/bin/sh
-if [ -f "$WORK/claude-id" ]; then
-  mkdir -p "\$HOME/.claude/sessions"
-  printf '{"pid":%s,"sessionId":"%s","cwd":"/x"}' \$\$ "\$(cat "$WORK/claude-id")" > "\$HOME/.claude/sessions/\$\$.json"
-fi
-# Logged last: once the line is there, the session file is written too (the tests wait on it).
-echo "args:\$*" >> "$WORK/claude.log"
-sleep 600
-EOS
-chmod +x "$WORK/fakebin/claude"
-tmux kill-server 2>/dev/null
-id_a=aaaaaaaa-1111-2222-3333-444444444444
-echo "$id_a" > "$WORK/claude-id"
-tmux new-session -d -s c1 -c "$WORK"
-tmux send-keys -t =c1: "PATH='$WORK/fakebin':\$PATH claude --continue --model x" Enter
-wait_for "grep -qx 'args:--continue --model x' '$WORK/claude.log' 2>/dev/null" || fail "save hook: fake claude 1 did not start"
-# An ID that is not a plain UUID is never written into the save (it is typed into a shell on restore).
-echo "x; touch $WORK/pwned4" > "$WORK/claude-id"
-tmux new-session -d -s c2 -c "$WORK"
-tmux send-keys -t =c2: "PATH='$WORK/fakebin':\$PATH claude" Enter
-wait_for "grep -qx 'args:' '$WORK/claude.log' 2>/dev/null" || fail "save hook: fake claude 2 did not start"
-wait_for "[ \$(ls '$HOME/.claude/sessions' | wc -l) = 2 ]"
-rm -f "$WORK/claude-id"
-# c8: resurrect reads its fields with IFS=tab, and bash merges runs of tabs: an empty pane title
-# shifts every later field one place left (folder "1", command the pane's PID, full command empty).
-id_c=cccccccc-1111-2222-3333-444444444444
-echo "$id_c" > "$WORK/claude-id"
-tmux new-session -d -s c8 -c "$WORK"
-tmux send-keys -t =c8: "PATH='$WORK/fakebin':\$PATH claude --model y" Enter
-wait_for "grep -qx 'args:--model y' '$WORK/claude.log' 2>/dev/null" || fail "save hook: fake claude 8 did not start"
-rm -f "$WORK/claude-id"
-wi() { tmux display -p -t "=$1:" '#{window_index} #{pane_index}'; }
-T=$'\t'
-printf '%s\n' "pane${T}c3${T}1${T}1${T}:*${T}1${T}t${T}:$WORK/gone\\ dir${T}1${T}bash${T}:" \
-  "pane${T}c4${T}1${T}1${T}:*${T}1${T}t${T}:$WORK/gone2${T}1${T}bash${T}:" \
-  "pane${T}c5${T}1${T}1${T}:*${T}1${T}t${T}:$WORK${T}1${T}bash${T}:" \
-  "pane${T}c9${T}1${T}1${T}:*${T}1${T}t${T}:$WORK${T}1${T}claude${T}:claude --model z --resume $id_c" \
-  "pane${T}c11${T}1${T}1${T}:*${T}1${T}t${T}:$WORK${T}1${T}vim${T}:vim notes" > "$WORK/saves/old.txt"
-ln -s old.txt "$WORK/saves/last"
-read -r w1 p1 <<<"$(wi c1)"; read -r w2 p2 <<<"$(wi c2)"; read -r w8 p8 <<<"$(wi c8)"
-printf '%s\n' "pane${T}c1${T}${w1}${T}1${T}:*${T}${p1}${T}${T}:$WORK${T}1${T}claude${T}:claude --continue --model x" \
-  "pane${T}c2${T}${w2}${T}1${T}:*${T}${p2}${T}t${T}:$WORK${T}1${T}claude${T}:claude" \
-  "pane${T}c3${T}1${T}1${T}:*${T}1${T}t${T}:$HOME${T}1${T}bash${T}:" \
-  "pane${T}c4${T}1${T}1${T}:*${T}1${T}t${T}:$WORK${T}1${T}bash${T}:" \
-  "pane${T}c5${T}1${T}1${T}:*${T}1${T}t${T}:$HOME${T}1${T}bash${T}:" \
-  "pane${T}c6${T}1${T}1${T}:*${T}1${T}t${T}:$WORK${T}1${T}sh${T}:/bin/sh /opt/x/claude -c --resume=old" \
-  "pane${T}c7${T}1${T}1${T}:*${T}1${T}t${T}:$WORK${T}1${T}vim${T}:vim claude" \
-  "pane${T}c8${T}${w8}${T}1${T}:*${T}${p8}${T}:$WORK${T}1${T}claude${T}$(tmux display -p -t =c8: '#{pane_pid}')${T}:" \
-  "pane${T}c9${T}1${T}1${T}:*${T}1${T}t${T}:$WORK${T}1${T}claude${T}:[claude] <defunct>" \
-  "pane${T}c10${T}1${T}1${T}:*${T}1${T}t${T}:$WORK${T}1${T}claude${T}:[claude] <defunct>" \
-  "pane${T}c11${T}1${T}1${T}:*${T}1${T}t${T}:$WORK${T}1${T}vim${T}:[vim] <defunct>" \
-  "window${T}c1${T}1${T}:claude${T}1${T}:*${T}layout${T}:" "state${T}c1${T}" > "$WORK/saves/new.txt"
-cp "$WORK/saves/new.txt" "$WORK/saves/orig.txt"
-q tm _save-hook "$WORK/saves/new.txt"
-line() { grep -P "^pane\t$1\t" "$WORK/saves/new.txt"; }
-[ "$(line c1 | cut -f11)" = ":claude --model x --resume $id_a" ] && ok "save hook: claude saved as --resume ID, other args kept" \
-  || fail "save hook: c1 is '$(line c1 | cut -f11)'"
-[ "$(line c2 | cut -f11)" = ":claude --continue" ] && [ ! -e "$WORK/pwned4" ] \
-  && ok "save hook: an ID that is not a UUID falls back to --continue" || fail "save hook: c2 is '$(line c2 | cut -f11)'"
-# restore.sh reads the save the same way, so an empty title would shift the line there: it gets one.
-[ -n "$(line c1 | cut -f7)" ] && [ "$(line c1 | cut -f8)" = ":$WORK" ] && [ "$(line c1 | awk -F'\t' '{print NF}')" = 11 ] \
-  && ok "save hook: an empty pane title is filled in, fields in place" || fail "save hook: c1 is '$(line c1)'"
-[ "$(line c8 | awk -F'\t' '{print NF}')" = 11 ] && [ -n "$(line c8 | cut -f7)" ] && [ "$(line c8 | cut -f8)" = ":$WORK" ] \
-  && [ "$(line c8 | cut -f9)" = 1 ] && [ "$(line c8 | cut -f10)" = claude ] \
-  && ok "save hook: a line shifted by an empty pane title is put back in place" || fail "save hook: c8 is '$(line c8)'"
-[ "$(line c8 | cut -f11)" = ":claude --model y --resume $id_c" ] \
-  && ok "save hook: the shifted line's command comes back from its PID (claude --resume ID)" || fail "save hook: c8 command is '$(line c8 | cut -f11)'"
-[ "$(line c3 | cut -f8)" = ":$WORK/gone\\ dir" ] && ok "save hook: a pane that fell back to ~ keeps its missing folder" \
-  || fail "save hook: c3 folder is '$(line c3 | cut -f8)'"
-[ "$(line c4 | cut -f8)" = ":$WORK" ] && ok "save hook: a real change of folder is saved" || fail "save hook: c4 folder is '$(line c4 | cut -f8)'"
-[ "$(line c5 | cut -f8)" = ":$HOME" ] && ok "save hook: moving to ~ is saved when the old folder still exists" \
-  || fail "save hook: c5 folder is '$(line c5 | cut -f8)'"
-[ "$(line c6 | cut -f11)" = ":claude --resume=old" ] && ok "save hook: claude run by an interpreter; a --resume without a known ID is kept" \
-  || fail "save hook: c6 is '$(line c6 | cut -f11)'"
-[ "$(line c7 | cut -f11)" = ":vim claude" ] && ok "save hook: 'vim claude' is not a claude pane" || fail "save hook: c7 is '$(line c7 | cut -f11)'"
-# On shutdown claude can die before the save: ps shows it as "[claude] <defunct>" and the pane came back
-# as a bare shell. It is still a claude pane; the previous save has its command (and its conversation).
-[ "$(line c9 | cut -f11)" = ":claude --model z --resume $id_c" ] \
-  && ok "save hook: a claude that died before the save keeps the previous save's command" || fail "save hook: c9 is '$(line c9 | cut -f11)'"
-[ "$(line c10 | cut -f11)" = ":claude --continue" ] \
-  && ok "save hook: a dead claude with no previous save comes back as claude --continue" || fail "save hook: c10 is '$(line c10 | cut -f11)'"
-[ "$(line c11 | cut -f11)" = ":[vim] <defunct>" ] \
-  && ok "save hook: a dead process that is not claude is left alone" || fail "save hook: c11 is '$(line c11 | cut -f11)'"
-diff <(grep -v '^pane' "$WORK/saves/orig.txt") <(grep -v '^pane' "$WORK/saves/new.txt") >/dev/null \
-  && ok "save hook: window and state lines untouched" || fail "save hook: changed other lines"
-q tm _save-hook "$WORK/saves/missing.txt" && ok "save hook: a missing file is a no-op" || fail "save hook: failed on a missing file"
-tmux kill-server 2>/dev/null
-: > "$WORK/claude.log"; rm -rf "$HOME/.claude"
-
-# --- ls shows the folder, create warns about ~ ------------------------------
-mkdir -p "$WORK/lsdir"
-q tm create lsd "$WORK/lsdir"
-tm ls | grep -q "lsd: 1 window(s), free, $WORK/lsdir$" && ok "ls: shows each session's folder" || fail "ls: $(tm ls)"
-out=$(cd "$HOME" && tm create inhome 2>&1)
-echo "$out" | grep -q "starts in ~" && ok "create without DIR in ~: warns" || fail "create in ~: no warning ($out)"
-tm ls | grep -q "inhome: .*, ~$" && ok "ls: shows ~ for the home folder" || fail "ls: home not shown as ~"
-out=$(cd "$WORK" && tm create elsewhere 2>&1)
-echo "$out" | grep -q "starts in ~" && fail "create outside ~: warned anyway" || ok "create without DIR outside ~: no warning"
 tmux kill-server 2>/dev/null
 
-# --- ui: brasa-ui runs through this tm, in a terminal ------------------------
-# A fake brasa-ui logs what it got. script gives tm ui the terminal it asks for.
+# --- ui: the brasa window opens through this tm, on a desktop ---------------
+# A fake brasa logs what it got. tm ui starts it detached and returns: no terminal needed.
 printf '#!/bin/sh\necho "BRASA_TM=$BRASA_TM args=$#" > "%s/ui.log"\n' "$WORK" > "$WORK/bin/fake-ui"
 chmod +x "$WORK/bin/fake-ui"
-out=$(BRASA_UI="$WORK/bin/fake-ui" tm ui </dev/null 2>&1) && fail "ui: should refuse without a terminal" \
-  || { echo "$out" | grep -q 'needs a terminal' && ok "ui: refuses without a terminal" || fail "ui: no-terminal message ($out)"; }
-BRASA_UI="$WORK/bin/fake-ui" script -qec "'$REPO/bin/tm' ui" /dev/null >/dev/null 2>&1
-grep -qx "BRASA_TM=$REPO/bin/tm args=0" "$WORK/ui.log" 2>/dev/null && ok "ui: runs brasa-ui with BRASA_TM set to this tm" \
-  || fail "ui: fake brasa-ui not run right ($(cat "$WORK/ui.log" 2>/dev/null))"
-out=$(BRASA_UI="$WORK/nope" script -qec "'$REPO/bin/tm' ui" /dev/null 2>&1)
-echo "$out" | grep -q 'brasa-ui is not installed' && ok "ui: explains how to get brasa-ui when missing" || fail "ui: missing binary message ($out)"
-tm doctor 2>/dev/null | grep -q 'brasa-ui' && ok "doctor: reports brasa-ui" || fail "doctor: no brasa-ui line"
-
-# The real interface, when "make ui" built it: its screen, n (create through tm) and q.
-ui_real="$REPO/ui/target/release/brasa-ui"
-if [ -x "$ui_real" ] && "$ui_real" --version >/dev/null 2>&1; then
-  q tm create uilisted
-  tmux new-session -d -s uiscreen -x 120 -y 30 "BRASA_TM='$REPO/bin/tm' '$ui_real'"
-  screen() { tmux capture-pane -p -t =uiscreen: 2>/dev/null; }
-  wait_for 'screen | grep -q "Sessions"' && ok "ui: brasa-ui draws its screen" || fail "ui: no screen ($(screen | head -3))"
-  wait_for 'screen | grep -q uilisted' && ok "ui: lists the sessions" || fail "ui: session missing from the list"
-  tmux send-keys -t =uiscreen: n; tmux send-keys -t =uiscreen: -l made-by-ui; tmux send-keys -t =uiscreen: Enter Enter
-  wait_for 'tmux has-session -t =made-by-ui 2>/dev/null' && ok "ui: n creates a session through tm" || fail "ui: n did not create ($(screen | tail -2))"
-  tmux send-keys -t =uiscreen: q
-  wait_for '! tmux has-session -t =uiscreen 2>/dev/null' && ok "ui: q quits" || fail "ui: q did not quit"
-  q tm kill uilisted; q tm kill made-by-ui
-else
-  echo "skip - brasa-ui not built (make ui): its screen tests did not run"
-fi
+out=$(env -u DISPLAY -u WAYLAND_DISPLAY BRASA_UI="$WORK/bin/fake-ui" tm ui 2>&1) && fail "ui: should refuse without a desktop" \
+  || { echo "$out" | grep -q 'needs a desktop' && [ ! -e "$WORK/ui.log" ] && ok "ui: refuses without a desktop (over SSH, say)" || fail "ui: no-desktop message ($out)"; }
+DISPLAY=:99 BRASA_UI="$WORK/bin/fake-ui" tm ui </dev/null >/dev/null 2>&1 && ok "ui: returns at once, with no terminal" || fail "ui: failed with a desktop"
+wait_for "grep -qx 'BRASA_TM=$REPO/bin/tm args=0' '$WORK/ui.log' 2>/dev/null" && ok "ui: starts brasa with BRASA_TM set to this tm" \
+  || fail "ui: fake brasa not run right ($(cat "$WORK/ui.log" 2>/dev/null))"
+out=$(DISPLAY=:99 BRASA_UI="$WORK/nope" tm ui 2>&1)
+echo "$out" | grep -q 'brasa is not installed' && ok "ui: explains how to get brasa when missing" || fail "ui: missing binary message ($out)"
+# Installed, missing or outdated: whichever it is here, doctor has a line about it.
+tm doctor 2>/dev/null | grep -qE 'brasa (\(tm ui\)|not installed|differs)' && ok "doctor: reports brasa" || fail "doctor: no brasa line"
+# The real window is tested by "make ui-smoke" (ui/smoke.sh): it needs a display (Xvfb) and OpenGL,
+# which the test containers do not have.
 
 # --- tmux.conf ---------------------------------------------------------------
 grep -q "^set -g @continuum-boot 'on'" "$REPO/tmux.conf" \

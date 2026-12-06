@@ -1,83 +1,93 @@
-//! brasa-ui: terminal interface to manage tmux sessions. Reads the sessions from tmux and runs every
-//! action through the `tm` engine (bin/tm), so the command line and the interface never disagree.
+//! brasa: a window to manage tmux sessions. It draws itself (egui): no WebKit, GTK or other toolkit
+//! from the system. Every action runs through `tm` (bin/tm), so the window and the commands never disagree.
 
 mod app;
+mod config;
+mod engine;
+mod i18n;
+mod logic;
 mod tmux;
-mod ui;
 
-use std::io;
-use std::os::unix::process::CommandExt;
-use std::process::Command;
-use std::time::{Duration, Instant};
+use eframe::egui;
+use std::env;
+use std::sync::Arc;
 
-use ratatui::DefaultTerminal;
-use ratatui::crossterm::event::{self, Event, KeyEventKind};
-
-use app::{Action, App};
-
-/// How often the list and the preview are read again without a key press.
-const REFRESH: Duration = Duration::from_secs(1);
-
-fn main() -> io::Result<()> {
-    if let Some(arg) = std::env::args().nth(1) {
-        match arg.as_str() {
-            "--version" | "-V" => println!("brasa-ui {}", env!("CARGO_PKG_VERSION")),
-            _ => println!("Usage: brasa-ui   (keys are listed at the bottom of the screen)"),
-        }
-        return Ok(());
-    }
-    let cwd = std::env::current_dir()
-        .map(|p| p.display().to_string())
-        .unwrap_or_default();
-    let mut terminal = ratatui::try_init()?;
-    let result = run(&mut terminal, App::new(cwd));
-    ratatui::restore();
-    match result? {
-        // exec: the shell gets tmux back directly, as with "tm attach". Only returns on failure.
-        Some(name) => Err(Command::new(tmux::engine()).args(["attach", &name]).exec()),
-        None => Ok(()),
-    }
+/// The locale for messages, as the C library picks it: LC_ALL, then LC_MESSAGES, then LANG.
+fn messages_locale(get: impl Fn(&str) -> Option<String>) -> String {
+    ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .into_iter()
+        .filter_map(|k| get(k).filter(|v| !v.is_empty()))
+        .next()
+        .unwrap_or_default()
 }
 
-/// Returns the session to attach to, if any.
-fn run(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<Option<String>> {
-    let mut last = Instant::now() - REFRESH;
-    let mut shown: Option<String> = None;
-    app.status = "Ready. Arrows or j/k to move, Enter to attach.".into();
-    loop {
-        if last.elapsed() >= REFRESH {
-            app.set_sessions(tmux::list());
-            last = Instant::now();
-            shown = None; // reread the preview too
-        }
-        let current = app.current().map(|s| s.name.clone());
-        if current != shown {
-            app.preview = current.as_deref().map(tmux::preview).unwrap_or_default();
-            shown = current;
-        }
-        terminal.draw(|f| ui::draw(f, &app))?;
+fn main() -> eframe::Result {
+    if env::args().nth(1).as_deref() == Some("--version") {
+        println!("brasa {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    let var = |k: &str| env::var(k).ok();
+    let opts = app::Options {
+        lang_file: config::language_path(var("XDG_CONFIG_HOME").as_deref(), var("HOME").as_deref()),
+        locale: messages_locale(var),
+        home: var("HOME").unwrap_or_default(),
+        background: true,
+        smoke_file: env::var_os("BRASA_SMOKE_FILE").map(Into::into),
+    };
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("brasa")
+        // Matches brasa.desktop (StartupWMClass), so the desktop shows the brasa icon for this window.
+        .with_app_id("brasa")
+        .with_inner_size([1100.0, 700.0])
+        .with_min_inner_size([760.0, 480.0]);
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../icons/256x256.png")) {
+        viewport = viewport.with_icon(icon);
+    }
+    let native = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "brasa",
+        native,
+        Box::new(|cc| {
+            app::theme(&cc.egui_ctx);
+            Ok(Box::new(app::BrasaApp::new(Arc::new(engine::Tm), opts)))
+        }),
+    )
+}
 
-        if !event::poll(Duration::from_millis(200))? {
-            continue;
-        }
-        let Event::Key(key) = event::read()? else {
-            continue;
-        };
-        if key.kind != KeyEventKind::Press {
-            continue;
-        }
-        match app.on_key(key) {
-            Action::None => {}
-            Action::Quit => return Ok(None),
-            Action::Attach(name) => return Ok(Some(name)),
-            Action::Run(args) => {
-                app.status = match tmux::run_tm(&args) {
-                    Ok(msg) if msg.is_empty() => format!("Done: tm {}", args.join(" ")),
-                    Ok(msg) => msg,
-                    Err(msg) => format!("Failed: {msg}"),
-                };
-                last = Instant::now() - REFRESH; // reload now
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn messages_locale_follows_lc_all_then_lc_messages_then_lang() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
             }
-        }
+        };
+        assert_eq!(
+            messages_locale(env(&[("LANG", "pt_BR.UTF-8")])),
+            "pt_BR.UTF-8"
+        );
+        assert_eq!(
+            messages_locale(env(&[("LANG", "pt_BR.UTF-8"), ("LC_MESSAGES", "es_ES")])),
+            "es_ES"
+        );
+        assert_eq!(
+            messages_locale(env(&[("LC_ALL", "en_US"), ("LC_MESSAGES", "es_ES")])),
+            "en_US"
+        );
+        // An empty variable does not count, as in the C library.
+        assert_eq!(
+            messages_locale(env(&[("LC_ALL", ""), ("LANG", "es_AR")])),
+            "es_AR"
+        );
+        assert_eq!(messages_locale(env(&[])), "");
     }
 }

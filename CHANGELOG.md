@@ -1,5 +1,13 @@
 # Changelog
 
+## 3.0.0
+
+- `tm ui` now opens **brasa, a window** instead of the terminal screen of 2.2: the sessions with state, folder and a filter, a live preview of the selected one, and a button (and a key) for each action: open in a terminal, new, rename, detach, kill (asks first), save. It speaks Portuguese, English and Spanish, asks on the first run, and keeps the choice in `~/.config/brasa/language`.
+- `tm ui-install` downloads the window (`brasa-ARCH-linux`, SHA256 pinned), adds it to the applications menu with its icon and removes the old terminal screen (`brasa-ui`). The window is self-contained (egui): one file linking only the C library, nothing else to install. Over SSH, `tm ui` explains that it needs a desktop.
+- Security: no web view and no network; every action runs `tm` with the name as one argument, never through a shell. The release build is refused if it links anything beyond the C library or needs a glibc newer than Ubuntu 22.04's.
+- Tests: the window's logic and its interface (driven through egui_kittest with a fake tm: buttons, keys, dialogs, language), and the real window opened headless (Xvfb) against a throwaway tmux, in CI and before each release.
+- The pins are empty until the 3.0.0 release is published and pinned.
+
 ## 2.2.1
 
 - `tm ui-install` (and so `tm setup`) now downloads brasa-ui from the v2.2.0 release: its version and SHA256 for x86_64 and aarch64 are pinned in `bin/tm`.

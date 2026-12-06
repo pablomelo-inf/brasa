@@ -27,8 +27,8 @@ Clone anywhere: `tm` is a link to wherever you cloned. Without an SSH key on Git
 |---|---|
 | `tm` | Pick a session with fzf (or show the help) |
 | `tm ls` | List sessions (in use / free) and their folders |
-| `tm ui` | Manage sessions in a screen with preview and keys (preview, see below) |
-| `tm ui-install` | Download brasa-ui (the screen behind `tm ui`) for this machine, checked against its pinned SHA256 |
+| `tm ui` | Open the brasa window: sessions with preview, one click per action (see below) |
+| `tm ui-install` | Download the brasa window for this machine, checked against its pinned SHA256 |
 | `tm attach NAME [DIR]` | Attach, creating the session (in DIR) if missing; inside tmux it switches |
 | `tm create NAME [DIR]` | Create detached |
 | `tm open [--all] [NAME...]` | One terminal tab per session (default: free ones); `TM_TERMINAL=...` forces a terminal |
@@ -46,15 +46,17 @@ Names are plain data: a session may be called `clean`, `a b` or `-x`. Targets ar
 
 Machine-specific tmux settings go in `~/.tmux.local.conf` (loaded at the end, not in the repo). `Ctrl+b r` reloads the config.
 
-## Interface (preview)
+## The brasa window
 
-`tm ui` opens **brasa-ui**: the sessions on the left (in use / free, folder), the selected one's screen on the right, and one key per action: `Enter` attach, `n` new, `r` rename, `d` detach, `x` kill (asks first), `o` open in a tab, `s` save, `/` filter, `q` quit. Every action runs through `tm`, so the interface and the commands never disagree. It is optional: every command above works without it.
+`tm ui`, or **brasa** in the applications menu, opens a window: the sessions on the left (in use / free, folder, filter), the selected one's screen on the right, live, and buttons for each action: open in a terminal, new, rename, detach, kill (asks first), save. Keys too: `Enter` open, `n` new, `r` rename, `d` detach, `Delete` kill, `s` save, `/` filter, `f` search the screen (`Enter` jumps to the next match). As in VS Code, the icon in the thin bar on the left (or `Ctrl+B`) folds the list away so the screen takes the whole window, and opens it again. It speaks Portuguese, English and Spanish: it asks on the first run, and the menu at the top changes it (kept in `~/.config/brasa/language`). Every action runs through `tm`, so the window and the commands never disagree. It is optional: every command above works without it, and over SSH (no desktop) `tm ui` says so and points to them.
 
-`tm setup` installs it with `tm ui-install`: a static binary from this repo's GitHub releases, for x86_64 or aarch64, runs on any distro. Like the plugins, its version and SHA256 are pinned in `bin/tm`, and a download that does not match is refused. If it cannot be installed (offline, another CPU), setup goes on without it. `tm update` follows a new pin only when `tm ui-install` put brasa-ui there; `tm uninstall` removes it. To build it yourself instead, in docker with nothing else to install: `make ui`. `tm doctor` says which one `tm ui` uses.
+`tm setup` installs it with `tm ui-install`: a binary from this repo's GitHub releases, for x86_64 or aarch64, plus its menu entry and icon. Like the plugins, its version and SHA256 are pinned in `bin/tm`, and a download that does not match is refused. It is built on Ubuntu 22.04 and runs there and on newer distros. It is self-contained: one file that draws itself (with [egui](https://github.com/emilk/egui)), linking only the C library; it uses the desktop's own X11 or Wayland and OpenGL, so there is nothing else to install. If it cannot be installed (offline, another CPU), setup goes on without it. `tm update` follows a new pin only when `tm ui-install` put it there; `tm uninstall` removes it. To build it yourself instead, in docker with nothing else to install: `make ui`. `tm doctor` says which one `tm ui` uses.
+
+**Security:** the window has no web view, no network access and loads nothing at run time. It reads tmux directly and runs every action as `tm` with the session name as one argument, never through a shell; text from tmux is only drawn as text. The only file it writes is its language choice, atomically.
 
 **Contributing:** this repo is public. Run `make hooks` once per clone: the pre-push hook then refuses a push whose new lines or messages carry this machine's home path, hostname or git email, the names of the tmux sessions running here, claude.ai links or a secret (private keys, common token formats). The patterns are read from your machine at push time; nothing personal is stored in the hook.
 
-**Releasing (maintainers):** bump `TM_VERSION` in `bin/tm` and `version` in `ui/Cargo.toml`, add the `## X.Y.Z` section to `CHANGELOG.md`, push the tag `vX.Y.Z`. The release workflow checks the versions, builds the static binaries on an x86_64 and an aarch64 runner, and publishes them with `SHA256SUMS`. Then `make ui-pin VERSION=X.Y.Z`, review the diff of `bin/tm` and commit: from then on `tm ui-install` downloads that release.
+**Releasing (maintainers):** bump `TM_VERSION` in `bin/tm` and `version` in `ui/Cargo.toml`, add the `## X.Y.Z` section to `CHANGELOG.md`, push the tag `vX.Y.Z`. The release workflow runs the whole CI, checks the versions, builds the window on an x86_64 and an aarch64 runner, opens each build headless against a throwaway tmux, and publishes them with `SHA256SUMS`. Then `make ui-pin VERSION=X.Y.Z`, review the diff of `bin/tm` and commit: from then on `tm ui-install` downloads that release.
 
 ## Copy & paste
 
