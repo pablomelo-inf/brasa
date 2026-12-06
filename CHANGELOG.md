@@ -1,5 +1,9 @@
 # Changelog
 
+## 3.0.1
+
+- `tm ui-install` (and so `tm setup` and `tm update`) now downloads the brasa window from the v3.0.0 release: its version and SHA256 for x86_64 and aarch64 are pinned in `bin/tm`. It also replaces the 2.2 terminal screen (brasa-ui) and adds brasa to the applications menu.
+
 ## 3.0.0
 
 - `tm ui` now opens **brasa, a window** instead of the terminal screen of 2.2: the sessions with state, folder and a filter, a live preview of the selected one, and a button (and a key) for each action: open in a terminal, new, rename, detach, kill (asks first), save. It speaks Portuguese, English and Spanish, asks on the first run, and keeps the choice in `~/.config/brasa/language`.
