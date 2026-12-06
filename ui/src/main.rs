@@ -6,7 +6,9 @@ mod config;
 mod engine;
 mod i18n;
 mod logic;
+mod terminal;
 mod tmux;
+mod wizard;
 
 use eframe::egui;
 use std::env;

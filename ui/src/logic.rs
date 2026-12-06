@@ -40,7 +40,7 @@ pub struct Counts {
 }
 
 pub fn counts(sessions: &[Session]) -> Counts {
-    let live = sessions.iter().filter(|s| s.attached).count();
+    let live = sessions.iter().filter(|s| s.attached()).count();
     Counts {
         total: sessions.len(),
         live,
@@ -104,7 +104,7 @@ mod tests {
         Session {
             name: name.into(),
             windows: 1,
-            attached,
+            clients: attached as u32,
             window: "bash".into(),
             path: path.into(),
         }

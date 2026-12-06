@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- The screen on the right of the brasa window is now a real terminal: `tmux attach` to the selected session (one client that follows the selection), with colors, the cursor, the mouse wheel and the keyboard once clicked (`Ctrl+b` included). The window's own client does not count as "in use". The search uses tmux's copy mode, over the whole history. Copy and paste as in VS Code's terminal: drag selects (double click: a word), Ctrl+C copies a selection and interrupts without one, Ctrl+Shift+C copies, Ctrl+V, Ctrl+Shift+V and Shift+Insert paste (marked as a paste, so it cannot run hidden commands); copies made inside tmux reach the clipboard (OSC 52). The window now has clipboard access at all (it was built without it). Built on alacritty_terminal; the binary still links only the C library.
+- A setup assistant opens on a machine not set up yet: language, what to set up, then `tm conf`, `tm plugins`, `tm link` and `tm boot`, with each step's progress and "Try again". `tm _configured` tells the window whether setup ran.
+
 ## 3.0.1
 
 - `tm ui-install` (and so `tm setup` and `tm update`) now downloads the brasa window from the v3.0.0 release: its version and SHA256 for x86_64 and aarch64 are pinned in `bin/tm`. It also replaces the 2.2 terminal screen (brasa-ui) and adds brasa to the applications menu.

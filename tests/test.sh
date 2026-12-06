@@ -166,7 +166,11 @@ echo y | q tm kill-all
 tmux has-session -t =keep 2>/dev/null && fail "kill-all: 'y' did not kill" || ok "kill-all: 'y' kills everything"
 
 # --- conf: link, idempotent, never overwrites a backup ----------------------
+# _configured tells the brasa window whether to open its setup assistant: yes until conf ran.
+out=$(tm _configured 2>&1) && fail "_configured: yes before conf" \
+  || { [ -z "$out" ] && ok "_configured: no before conf, silently" || fail "_configured: said $out"; }
 q tm conf
+tm _configured && ok "_configured: yes after conf" || fail "_configured: no after conf"
 [ "$(readlink -f "$HOME/.tmux.conf")" = "$REPO/tmux.conf" ] && ok "conf links tmux.conf" || fail "conf link wrong"
 q tm conf
 [ ! -e "$HOME/.tmux.conf.bak" ] && ok "conf is idempotent (no .bak)" || fail "conf made a .bak on 2nd run"

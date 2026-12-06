@@ -2,12 +2,18 @@
 //! The real one reads tmux directly and runs every action through `tm`, with the session name as one
 //! argument (never through a shell).
 
+use crate::terminal::Terminal;
 use crate::tmux::{self, Session};
+use eframe::egui;
 
 pub trait Engine: Send + Sync + 'static {
     fn sessions(&self) -> Vec<Session>;
     fn preview(&self, name: &str) -> String;
     fn last_save(&self) -> Option<u64>;
+    /// Whether setup ran here (tm _configured): if not, the window opens on the setup assistant.
+    fn configured(&self) -> bool;
+    /// A live terminal on SESSION (tmux attach), redrawing CTX; none if it cannot open one.
+    fn terminal(&self, session: &str, ctx: &egui::Context) -> Option<Terminal>;
     /// `tm ARGS`: its last line on success, its error otherwise.
     fn run(&self, args: &[String]) -> Result<String, String>;
 }
@@ -24,6 +30,12 @@ impl Engine for Tm {
     }
     fn last_save(&self) -> Option<u64> {
         tmux::last_save()
+    }
+    fn configured(&self) -> bool {
+        tmux::run_tm(&["_configured".to_string()]).is_ok()
+    }
+    fn terminal(&self, session: &str, ctx: &egui::Context) -> Option<Terminal> {
+        Terminal::attach(session, &[], (80, 24), Some(ctx.clone())).ok()
     }
     fn run(&self, args: &[String]) -> Result<String, String> {
         tmux::run_tm(args)

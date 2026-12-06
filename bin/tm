@@ -706,6 +706,8 @@ case $CMD in
   _commands) list_commands "$@" ;;
   _sessions) sessions ;;
   _unit) render_unit ;;
+  # For the brasa window: exit 0 once setup linked tmux.conf (else it opens its setup assistant).
+  _configured) links_to "$HOME/.tmux.conf" "$REPO/tmux.conf" ;;
   _after-update) after_update ;;
   _save-hook) save_hook "$@" ;;
   *) die "Unknown command: $CMD. See: tm help" ;;
