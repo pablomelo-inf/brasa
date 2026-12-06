@@ -297,6 +297,151 @@ rm -f "$ui_dest"
 
 tmux kill-server 2>/dev/null
 
+# --- pre-push hook: no personal data or secrets in a push -------------------
+if command -v git >/dev/null; then
+  g() { git -c user.name=t -c user.email=hook-test@example.org -c init.defaultBranch=main "$@"; }
+  q g init -q --bare "$WORK/hook-remote.git"
+  q g init -q "$WORK/hook"
+  q git -C "$WORK/hook" config core.hooksPath "$REPO/.githooks"
+  q git -C "$WORK/hook" remote add origin "$WORK/hook-remote.git"
+  hook_push() { # hook_push FILE-CONTENT: commits it and pushes; status of the push
+    printf '%s\n' "$1" > "$WORK/hook/f"; q g -C "$WORK/hook" add f; q g -C "$WORK/hook" commit -qm change
+    git -C "$WORK/hook" push -q origin HEAD:main >/dev/null 2>&1
+  }
+  hook_push "nothing personal here" && ok "pre-push: a clean push goes through" || fail "pre-push: blocked a clean push"
+  hook_push "log at $HOME/notes.txt" && fail "pre-push: let the home path through" || ok "pre-push: blocks this machine's home path"
+  q git -C "$WORK/hook" reset -q --hard origin/main
+  hook_push "see https://claude"".ai/artifact/abc" && fail "pre-push: let a claude.ai link through" || ok "pre-push: blocks claude.ai links"
+  q git -C "$WORK/hook" reset -q --hard origin/main
+  q tm create hookprivatesess
+  hook_push "worked on hookprivatesess today" && fail "pre-push: let a running session's name through" || ok "pre-push: blocks names of the sessions running here"
+  q tm kill hookprivatesess
+  q git -C "$WORK/hook" reset -q --hard origin/main
+  q tm create obs
+  hook_push "jobs: the word obs inside jobs is fine" && ok "pre-push: whole words only (short names ignored)" || fail "pre-push: false positive on a common word"
+  q tm kill obs
+fi
+
+# --- update: pulls and runs the new version -------------------------------
+if command -v git >/dev/null; then
+  g() { git -c user.name=t -c user.email=t@t -c init.defaultBranch=main -c advice.detachedHead=false "$@"; }
+  mkdir -p "$WORK/up"
+  cp -r "$REPO/bin" "$REPO/completions" "$REPO/tmux.conf" "$REPO/tmux.service" "$WORK/up/"
+  q g -C "$WORK/up" init; q g -C "$WORK/up" add -A; q g -C "$WORK/up" commit -m one
+  q g clone "$WORK/up" "$WORK/clone"
+  echo "# new" >> "$WORK/up/tmux.conf"; q g -C "$WORK/up" commit -am two
+  q "$WORK/clone/bin/tm" update
+  [ "$(git -C "$WORK/clone" rev-parse HEAD)" = "$(git -C "$WORK/up" rev-parse HEAD)" ] && ok "update: pulls the repo" || fail "update: did not pull"
+  echo "# local" >> "$WORK/clone/tmux.conf"; q g -C "$WORK/clone" commit -am local
+  echo "# diverged" >> "$WORK/up/tmux.service"; q g -C "$WORK/up" commit -am three
+  q "$WORK/clone/bin/tm" update && fail "update: a diverged repo should fail" || ok "update: refuses to merge (fast-forward only)"
+fi
+
+# --- save hook: claude panes get their own conversation, a missing folder is kept ------------
+# A fake "claude" (not exec'd, so ps shows it as the pane's command) logs how it was started and,
+# when $WORK/claude-id exists, writes the per-process file real claude keeps (~/.claude/sessions/PID.json).
+mkdir -p "$WORK/fakebin" "$WORK/saves"
+cat > "$WORK/fakebin/claude" <<EOS
+#!/bin/sh
+if [ -f "$WORK/claude-id" ]; then
+  mkdir -p "\$HOME/.claude/sessions"
+  printf '{"pid":%s,"sessionId":"%s","cwd":"/x"}' \$\$ "\$(cat "$WORK/claude-id")" > "\$HOME/.claude/sessions/\$\$.json"
+fi
+# Logged last: once the line is there, the session file is written too (the tests wait on it).
+echo "args:\$*" >> "$WORK/claude.log"
+sleep 600
+EOS
+chmod +x "$WORK/fakebin/claude"
+tmux kill-server 2>/dev/null
+id_a=aaaaaaaa-1111-2222-3333-444444444444
+echo "$id_a" > "$WORK/claude-id"
+tmux new-session -d -s c1 -c "$WORK"
+tmux send-keys -t =c1: "PATH='$WORK/fakebin':\$PATH claude --continue --model x" Enter
+wait_for "grep -qx 'args:--continue --model x' '$WORK/claude.log' 2>/dev/null" || fail "save hook: fake claude 1 did not start"
+# An ID that is not a plain UUID is never written into the save (it is typed into a shell on restore).
+echo "x; touch $WORK/pwned4" > "$WORK/claude-id"
+tmux new-session -d -s c2 -c "$WORK"
+tmux send-keys -t =c2: "PATH='$WORK/fakebin':\$PATH claude" Enter
+wait_for "grep -qx 'args:' '$WORK/claude.log' 2>/dev/null" || fail "save hook: fake claude 2 did not start"
+wait_for "[ \$(ls '$HOME/.claude/sessions' | wc -l) = 2 ]"
+rm -f "$WORK/claude-id"
+# c8: resurrect reads its fields with IFS=tab, and bash merges runs of tabs: an empty pane title
+# shifts every later field one place left (folder "1", command the pane's PID, full command empty).
+id_c=cccccccc-1111-2222-3333-444444444444
+echo "$id_c" > "$WORK/claude-id"
+tmux new-session -d -s c8 -c "$WORK"
+tmux send-keys -t =c8: "PATH='$WORK/fakebin':\$PATH claude --model y" Enter
+wait_for "grep -qx 'args:--model y' '$WORK/claude.log' 2>/dev/null" || fail "save hook: fake claude 8 did not start"
+rm -f "$WORK/claude-id"
+wi() { tmux display -p -t "=$1:" '#{window_index} #{pane_index}'; }
+T=$'\t'
+printf '%s\n' "pane${T}c3${T}1${T}1${T}:*${T}1${T}t${T}:$WORK/gone\\ dir${T}1${T}bash${T}:" \
+  "pane${T}c4${T}1${T}1${T}:*${T}1${T}t${T}:$WORK/gone2${T}1${T}bash${T}:" \
+  "pane${T}c5${T}1${T}1${T}:*${T}1${T}t${T}:$WORK${T}1${T}bash${T}:" \
+  "pane${T}c9${T}1${T}1${T}:*${T}1${T}t${T}:$WORK${T}1${T}claude${T}:claude --model z --resume $id_c" \
+  "pane${T}c11${T}1${T}1${T}:*${T}1${T}t${T}:$WORK${T}1${T}vim${T}:vim notes" > "$WORK/saves/old.txt"
+ln -s old.txt "$WORK/saves/last"
+read -r w1 p1 <<<"$(wi c1)"; read -r w2 p2 <<<"$(wi c2)"; read -r w8 p8 <<<"$(wi c8)"
+printf '%s\n' "pane${T}c1${T}${w1}${T}1${T}:*${T}${p1}${T}${T}:$WORK${T}1${T}claude${T}:claude --continue --model x" \
+  "pane${T}c2${T}${w2}${T}1${T}:*${T}${p2}${T}t${T}:$WORK${T}1${T}claude${T}:claude" \
+  "pane${T}c3${T}1${T}1${T}:*${T}1${T}t${T}:$HOME${T}1${T}bash${T}:" \
+  "pane${T}c4${T}1${T}1${T}:*${T}1${T}t${T}:$WORK${T}1${T}bash${T}:" \
+  "pane${T}c5${T}1${T}1${T}:*${T}1${T}t${T}:$HOME${T}1${T}bash${T}:" \
+  "pane${T}c6${T}1${T}1${T}:*${T}1${T}t${T}:$WORK${T}1${T}sh${T}:/bin/sh /opt/x/claude -c --resume=old" \
+  "pane${T}c7${T}1${T}1${T}:*${T}1${T}t${T}:$WORK${T}1${T}vim${T}:vim claude" \
+  "pane${T}c8${T}${w8}${T}1${T}:*${T}${p8}${T}:$WORK${T}1${T}claude${T}$(tmux display -p -t =c8: '#{pane_pid}')${T}:" \
+  "pane${T}c9${T}1${T}1${T}:*${T}1${T}t${T}:$WORK${T}1${T}claude${T}:[claude] <defunct>" \
+  "pane${T}c10${T}1${T}1${T}:*${T}1${T}t${T}:$WORK${T}1${T}claude${T}:[claude] <defunct>" \
+  "pane${T}c11${T}1${T}1${T}:*${T}1${T}t${T}:$WORK${T}1${T}vim${T}:[vim] <defunct>" \
+  "window${T}c1${T}1${T}:claude${T}1${T}:*${T}layout${T}:" "state${T}c1${T}" > "$WORK/saves/new.txt"
+cp "$WORK/saves/new.txt" "$WORK/saves/orig.txt"
+q tm _save-hook "$WORK/saves/new.txt"
+line() { grep -P "^pane\t$1\t" "$WORK/saves/new.txt"; }
+[ "$(line c1 | cut -f11)" = ":claude --model x --resume $id_a" ] && ok "save hook: claude saved as --resume ID, other args kept" \
+  || fail "save hook: c1 is '$(line c1 | cut -f11)'"
+[ "$(line c2 | cut -f11)" = ":claude --continue" ] && [ ! -e "$WORK/pwned4" ] \
+  && ok "save hook: an ID that is not a UUID falls back to --continue" || fail "save hook: c2 is '$(line c2 | cut -f11)'"
+# restore.sh reads the save the same way, so an empty title would shift the line there: it gets one.
+[ -n "$(line c1 | cut -f7)" ] && [ "$(line c1 | cut -f8)" = ":$WORK" ] && [ "$(line c1 | awk -F'\t' '{print NF}')" = 11 ] \
+  && ok "save hook: an empty pane title is filled in, fields in place" || fail "save hook: c1 is '$(line c1)'"
+[ "$(line c8 | awk -F'\t' '{print NF}')" = 11 ] && [ -n "$(line c8 | cut -f7)" ] && [ "$(line c8 | cut -f8)" = ":$WORK" ] \
+  && [ "$(line c8 | cut -f9)" = 1 ] && [ "$(line c8 | cut -f10)" = claude ] \
+  && ok "save hook: a line shifted by an empty pane title is put back in place" || fail "save hook: c8 is '$(line c8)'"
+[ "$(line c8 | cut -f11)" = ":claude --model y --resume $id_c" ] \
+  && ok "save hook: the shifted line's command comes back from its PID (claude --resume ID)" || fail "save hook: c8 command is '$(line c8 | cut -f11)'"
+[ "$(line c3 | cut -f8)" = ":$WORK/gone\\ dir" ] && ok "save hook: a pane that fell back to ~ keeps its missing folder" \
+  || fail "save hook: c3 folder is '$(line c3 | cut -f8)'"
+[ "$(line c4 | cut -f8)" = ":$WORK" ] && ok "save hook: a real change of folder is saved" || fail "save hook: c4 folder is '$(line c4 | cut -f8)'"
+[ "$(line c5 | cut -f8)" = ":$HOME" ] && ok "save hook: moving to ~ is saved when the old folder still exists" \
+  || fail "save hook: c5 folder is '$(line c5 | cut -f8)'"
+[ "$(line c6 | cut -f11)" = ":claude --resume=old" ] && ok "save hook: claude run by an interpreter; a --resume without a known ID is kept" \
+  || fail "save hook: c6 is '$(line c6 | cut -f11)'"
+[ "$(line c7 | cut -f11)" = ":vim claude" ] && ok "save hook: 'vim claude' is not a claude pane" || fail "save hook: c7 is '$(line c7 | cut -f11)'"
+# On shutdown claude can die before the save: ps shows it as "[claude] <defunct>" and the pane came back
+# as a bare shell. It is still a claude pane; the previous save has its command (and its conversation).
+[ "$(line c9 | cut -f11)" = ":claude --model z --resume $id_c" ] \
+  && ok "save hook: a claude that died before the save keeps the previous save's command" || fail "save hook: c9 is '$(line c9 | cut -f11)'"
+[ "$(line c10 | cut -f11)" = ":claude --continue" ] \
+  && ok "save hook: a dead claude with no previous save comes back as claude --continue" || fail "save hook: c10 is '$(line c10 | cut -f11)'"
+[ "$(line c11 | cut -f11)" = ":[vim] <defunct>" ] \
+  && ok "save hook: a dead process that is not claude is left alone" || fail "save hook: c11 is '$(line c11 | cut -f11)'"
+diff <(grep -v '^pane' "$WORK/saves/orig.txt") <(grep -v '^pane' "$WORK/saves/new.txt") >/dev/null \
+  && ok "save hook: window and state lines untouched" || fail "save hook: changed other lines"
+q tm _save-hook "$WORK/saves/missing.txt" && ok "save hook: a missing file is a no-op" || fail "save hook: failed on a missing file"
+tmux kill-server 2>/dev/null
+: > "$WORK/claude.log"; rm -rf "$HOME/.claude"
+
+# --- ls shows the folder, create warns about ~ ------------------------------
+mkdir -p "$WORK/lsdir"
+q tm create lsd "$WORK/lsdir"
+tm ls | grep -q "lsd: 1 window(s), free, $WORK/lsdir$" && ok "ls: shows each session's folder" || fail "ls: $(tm ls)"
+out=$(cd "$HOME" && tm create inhome 2>&1)
+echo "$out" | grep -q "starts in ~" && ok "create without DIR in ~: warns" || fail "create in ~: no warning ($out)"
+tm ls | grep -q "inhome: .*, ~$" && ok "ls: shows ~ for the home folder" || fail "ls: home not shown as ~"
+out=$(cd "$WORK" && tm create elsewhere 2>&1)
+echo "$out" | grep -q "starts in ~" && fail "create outside ~: warned anyway" || ok "create without DIR outside ~: no warning"
+tmux kill-server 2>/dev/null
+
 # --- ui: the brasa window opens through this tm, on a desktop ---------------
 # A fake brasa logs what it got. tm ui starts it detached and returns: no terminal needed.
 printf '#!/bin/sh\necho "BRASA_TM=$BRASA_TM args=$#" > "%s/ui.log"\n' "$WORK" > "$WORK/bin/fake-ui"
