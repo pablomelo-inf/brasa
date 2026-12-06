@@ -1,0 +1,48 @@
+# Changelog
+
+## 2.2.0
+
+- License: Apache 2.0 (was MIT), with a `NOTICE` file. Versions up to 2.1 stay available under MIT.
+- The repository is now `pablomelo-inf/brasa` (was `tmux-guia`). An old clone needs its remote changed once (see README, Setup); `tm ui-install` downloads from the new address.
+- New: `tm ui`, a screen to manage sessions (brasa-ui, preview). The sessions with their state and folder, a live preview of the selected one, and one key per action (attach, new, rename, detach, kill with confirmation, open in a tab, save, filter). Written in Rust (ratatui) in `ui/`; every action runs through `tm`, so the commands keep being the single source of truth. `tm doctor` reports it. Nothing changes for those who use only the commands.
+- New: `tm ui-install` downloads brasa-ui from the GitHub releases: a static binary (musl) for x86_64 or aarch64 that runs on any distro. Its version and SHA256 are pinned in `bin/tm` like the plugins, and a download that does not match is refused, leaving nothing behind. `tm setup` runs it (and goes on without it when it fails), `tm update` follows a new pin, `tm uninstall` removes it. Until a release is pinned it says so; `make ui` builds brasa-ui from source, in docker.
+- Release workflow: a tag `vX.Y.Z` first runs the whole CI on the tagged commit (tests, lint, audit with trivy) and stops if it fails; then it checks that the tag matches `bin/tm`, `ui/Cargo.toml` and the changelog, builds brasa-ui natively on x86_64 and aarch64 runners, checks it runs (also on Alpine, which has no glibc) and publishes it with `SHA256SUMS`. `make ui-pin VERSION=X.Y.Z` then pins that release in `bin/tm`. No third-party actions.
+- New for contributors: `make hooks` enables a pre-push hook that refuses to publish personal data from the machine (home path, hostname, git email, running session names, claude.ai links) or secrets. Tested in the suite.
+- Tests: `tm ui-install` against a fake local release (download, already installed, changed file refused, failed download, unknown CPU, doctor, uninstall); `tm ui` (terminal check, how it starts brasa-ui, the message when it is missing) and, when brasa-ui is built, its real screen in the throwaway tmux server. `make ui-test` runs its fmt check, clippy and unit tests; CI runs both, and `make audit` also lints `ui/Dockerfile` and scans `ui/Cargo.lock` for known vulnerabilities. Dependabot follows the Rust dependencies and the toolchain image.
+
+## 2.1.5
+
+- Fixed: `tm restore` with no server still failed at times (seen in CI on Ubuntu 24.04). continuum's restore script starts some time after the server, so the 2.1.4 wait could miss it and both restored at once. `tm restore` now keeps continuum out with its halt file (`~/tmux_no_auto_restore`, removed when `tm` exits; one the user made stays) and restores by itself.
+- Fixed: `tm restore` run outside tmux killed the server. tmux-resurrect takes the socket from `$TMUX`; with it unset it made the sessions on another socket and then killed the starting session, the last one on the server. `tm` now passes the server's socket.
+
+## 2.1.4
+
+- Fixed: `tm restore` with no server at times restored nothing. tmux-continuum skips its restore when it counts another tmux process at the server start, and the `tmux` commands `tm restore` ran while waiting for it were that process. It now waits without running tmux, and restores by itself if continuum skipped.
+
+## 2.1.3
+
+- Fixed: a claude pane came back as a bare shell after a reboot when claude died before the shutdown save. tmux-resurrect saved its command as `[claude] <defunct>`, which the save hook did not take for claude. The hook now gives such a pane the previous save's command (with its `--resume ID`), or `claude --continue` when there is none.
+
+## 2.1.2
+
+- Fixed: when the tmux server died by itself (crash, OOM, `tmux kill-server`), systemd ran the boot service's stop save with no server; tmux-resurrect wrote an empty save and pointed `last` at it, so the next boot restored nothing. The save now runs only while a server is up. Run `tm boot` (or `tm update`) to install the new unit.
+
+## 2.1.1
+
+- Fixed: a pane with an empty title (claude leaves it so at times) came back in `~` with a bare shell after a reboot. tmux-resurrect reads its save with `IFS=tab`, bash merges runs of tabs, and the empty field shifted the rest of the line (folder saved as `1`, command lost). The save hook puts the fields back, gets the command from the pane's PID and gives the pane a title, since the restore reads the file the same way.
+
+## 2.1.0
+
+- Fixed: after a reboot, `claude` panes could open another session's conversation (`--continue` picks the newest one in the folder, the same for every session in it, often `~`). Each save now records `claude --resume ID` per pane (`tm _save-hook`, a tmux-resurrect hook).
+- Fixed: a pane whose folder was missing at boot (disk not mounted yet) fell back to `~`, and the next save lost the real folder. The hook keeps it.
+- `tm ls` shows each session's folder; `tm attach`/`create` without a DIR warn when the session would start in `~`.
+
+## 2.0.0
+
+- `tm` is now a script (`bin/tm`) linked into `~/.local/bin`; the Makefile only keeps dev tasks. Run `make setup` once to migrate from the alias.
+- Fixed: `clean`/`open` mishandled names with spaces; targets matched by prefix (`tm kill pro` could kill `projeto`); `attach` inside tmux nested a client.
+- Fixed: without a UTF-8 locale tmux-resurrect wrote empty saves.
+- New commands: `pick`, `save`, `restore`, `update`, `doctor`, `uninstall`, `link`, `completion`; `open` takes names, `--all` and more terminals; `attach`/`create` take a DIR.
+- tmux.conf: windows from 1, splits in the current folder, `Ctrl+b r`, escape-time, true color, OSC 52, local overrides.
+- Boot unit gets this machine's tmux path.
+- Tests in Ubuntu 22.04/24.04 containers; security audit in CI; shellcheck on all code.

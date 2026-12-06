@@ -1,0 +1,574 @@
+#!/usr/bin/env bash
+# Tests for bin/tm. Runs in a throwaway HOME and tmux socket directory,
+# so it never touches the real sessions or dotfiles. Every fixed bug keeps a test here.
+# Network tests (plugin install, pinned commits, save/restore): RUN_NETWORK=1 tests/test.sh
+# `cond && ok ... || fail ...` is safe here: ok only echoes, so it never fails and trips the `||`.
+# shellcheck disable=SC2015,SC2016,SC2088,SC2329 # &&/|| as above; literal $ in patterns; helpers run via eval/q
+set -u
+
+REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# No dots in the path: tmux rewrites "." and ":" inside session names.
+WORK=$(mktemp -d /tmp/tmguiaXXXXXX)
+export HOME="$WORK/home" TMUX_TMPDIR="$WORK/tmux" XDG_DATA_HOME="$WORK/home/.local/share" XDG_CONFIG_HOME="$WORK/home/.config"
+mkdir -p "$HOME" "$TMUX_TMPDIR" "$WORK/bin"
+# Nothing from the real terminal may leak in: tm open would pick it and open real windows.
+unset TMUX TMUX_PANE TM_TERMINAL KITTY_WINDOW_ID KITTY_LISTEN_ON WEZTERM_PANE KONSOLE_VERSION GNOME_TERMINAL_SCREEN
+trap 'tmux kill-server 2>/dev/null; rm -rf "$WORK"' EXIT
+
+fails=0
+ok()   { echo "ok   - $1"; }
+fail() { echo "FAIL - $1"; fails=$((fails + 1)); }
+check() { # check "description" command...
+  local d=$1; shift
+  if "$@" >/dev/null 2>&1; then ok "$d"; else fail "$d"; fi
+}
+tm() { "$REPO/bin/tm" "$@"; }
+q() { "$@" >/dev/null 2>&1; }  # quiet
+wait_for() { # wait_for "shell condition" (up to 10 s)
+  local _
+  for _ in $(seq 100); do eval "$1" && return 0; sleep 0.1; done
+  return 1
+}
+# A stub program that logs its arguments, one call per line, to $WORK/NAME.log.
+stub() { printf '#!/bin/sh\necho "$*" >> "%s/%s.log"\n' "$WORK" "$1" > "$WORK/bin/$1"; chmod +x "$WORK/bin/$1"; }
+# A real client on a session, so it counts as "in use". script gives it a terminal;
+# the sleep keeps its stdin open (EOF would end it).
+attach_client() { sleep 60 | script -qfc "tmux attach -t '=$1'" /dev/null >/dev/null 2>&1 & }
+attached() { [ "$(tmux display -p -t "=$1:" '#{session_attached}' 2>/dev/null)" -gt 0 ] 2>/dev/null; }
+# Runs tm as if typed inside a pane of SESSION (TMUX/TMUX_PANE set like tmux does).
+tm_inside() { local s=$1; shift
+  TMUX="$(tmux display -p -t "=$s:" '#{socket_path},0,#{session_id}')" TMUX_PANE="$(tmux display -p -t "=$s:" '#{pane_id}')" tm "$@"; }
+
+# --- help and the command list ---------------------------------------------
+check "help runs" tm help
+check "version runs" tm version
+commands=$(tm _commands)
+[ -n "$commands" ] && ok "commands: $(echo "$commands" | tr '\n' ' ')" || fail "no commands listed"
+# Every listed command is in the help and handled by the dispatcher (and the other way round).
+for c in $commands; do
+  tm help | grep -q "^  $c " || fail "help misses $c"
+  grep -qE "^  ($c|$c\|[^)]*)\) " "$REPO/bin/tm" || fail "dispatcher misses $c"
+done
+handled=$(sed -n 's/^  \([a-z-]*\)[|)].*/\1/p' "$REPO/bin/tm" | grep -v '^_' | sort -u)
+[ "$handled" = "$(echo "$commands" | sort -u)" ] && ok "help, completion and dispatcher list the same commands" \
+  || fail "command lists differ: $(diff <(echo "$handled") <(echo "$commands" | sort -u) | tr '\n' ' ')"
+q tm nope && fail "unknown command should fail" || ok "unknown command fails"
+[ "$(tm </dev/null)" = "$(tm help)" ] && ok "tm with no arguments and no terminal shows the help" || fail "tm alone did not show the help"
+
+# TPM must be pinned before anything executes it (source-file loads it).
+body=$(sed -n '/^cmd_plugins()/,/^}/p' "$REPO/bin/tm")
+pin_line=$(echo "$body" | grep -n 'pin "$PLUGINS/tpm"' | head -1 | cut -d: -f1)
+run_line=$(echo "$body" | grep -n 'source-file' | head -1 | cut -d: -f1)
+[ -n "$pin_line" ] && [ -n "$run_line" ] && [ "$pin_line" -lt "$run_line" ] \
+  && ok "plugins: TPM is pinned before it runs" || fail "plugins: TPM runs before being pinned"
+
+# --- the old make alias is pointed to the new tm ----------------------------
+out=$(make --no-print-directory -C "$REPO" attach work 2>&1)
+echo "$out" | grep -q 'now a command of bin/tm' && ok "make attach (old alias): explains the move" || fail "make attach: no hint"
+
+# --- names are data: commands, spaces, ; and $() ------------------------------
+q tm create clean; q tm create other
+q tm kill clean
+{ ! tmux has-session -t =clean 2>/dev/null && tmux has-session -t =other 2>/dev/null; } \
+  && ok "kill clean: a session named like a command is just a name" || fail "kill clean: wrong result"
+q tm kill other
+
+q tm create "a b;touch $WORK/pwned"
+[ ! -e "$WORK/pwned" ] && ok "create: ; in name is not executed" || fail "create: ; in name was executed"
+tmux has-session -t "=a b;touch $WORK/pwned" 2>/dev/null && ok "create: odd name kept as is" || fail "create: odd name not kept"
+# shellcheck disable=SC2016 # the literal $() is the point of the test
+q tm rename "a b;touch $WORK/pwned" '$(touch '"$WORK"'/pwned2) x'
+[ ! -e "$WORK/pwned2" ] && ok "rename: \$() in new name is not executed" || fail "rename: \$() in new name was executed"
+q tm detach "x; touch $WORK/pwned3"
+[ ! -e "$WORK/pwned3" ] && ok "detach: ; in name is not executed" || fail "detach: ; in name was executed"
+q tm create -x
+tmux has-session -t =-x 2>/dev/null && ok "create: a name starting with - is a name, not an option" || fail "create: -x not created"
+tmux kill-server 2>/dev/null
+
+q tm create work
+q tm create work && fail "create: a second create should fail" || ok "create: refuses an existing name"
+q tm kill work
+tmux has-session -t =work 2>/dev/null && fail "kill: session still alive" || ok "kill removes the session"
+q tm kill && fail "kill without a name should fail" || ok "kill: missing name fails"
+
+# tmux turns "." into "_": create reports the real name, and attach finds it.
+out=$(tm create a.b 2>&1)
+echo "$out" | grep -q "'a_b' created" && tmux has-session -t =a_b 2>/dev/null \
+  && ok "create a.b: reports the name tmux used (a_b)" || fail "create a.b: $out"
+
+# create/attach NAME DIR: the session starts in DIR.
+mkdir -p "$WORK/proj dir"
+q tm create proj "$WORK/proj dir"
+[ "$(tmux display -p -t =proj: '#{pane_current_path}')" = "$WORK/proj dir" ] && ok "create NAME DIR: starts in DIR" || fail "create NAME DIR: wrong folder"
+q tm create nodir "$WORK/missing" && fail "create with a missing DIR should fail" || ok "create: missing DIR fails"
+tmux kill-server 2>/dev/null
+
+# --- exact targets: "pro" must never pick "projeto" by prefix ---------------
+q tm create projeto
+q tm kill pro; q tm rename pro x; q tm detach pro
+tmux has-session -t =projeto 2>/dev/null && ok "kill/rename/detach: no prefix match" || fail "hit 'projeto' via prefix 'pro'"
+tmux kill-server 2>/dev/null
+
+# --- clean, attach inside tmux (needs a real client) ------------------------
+q tm create "a b"; q tm create busy
+attach_client busy
+if wait_for "attached busy"; then
+  q tm clean
+  ! tmux has-session -t "=a b" 2>/dev/null && ok "clean: kills a free session with a space in its name" || fail "clean: skipped 'a b'"
+  tmux has-session -t =busy 2>/dev/null && ok "clean: keeps sessions in use" || fail "clean: killed a session in use"
+
+  # Inside tmux, attach switches the current client instead of nesting one.
+  q tm create other
+  q tm_inside busy attach other
+  attached other && ok "attach inside tmux: switches the client" || fail "attach inside tmux: did not switch"
+  q tm_inside other attach brand-new "$WORK/proj dir"
+  { attached brand-new && [ "$(tmux display -p -t =brand-new: '#{pane_current_path}')" = "$WORK/proj dir" ]; } \
+    && ok "attach inside tmux: creates a missing session in DIR and switches" || fail "attach inside tmux: missing session not created"
+else
+  fail "could not attach a test client (is 'script' installed?)"
+fi
+tmux kill-server 2>/dev/null
+
+# --- open: terminals are stubbed and log their arguments --------------------
+stub gnome-terminal; stub xfce4-terminal; stub xterm
+q tm create oa; q tm create "o b"; q tm create busy
+attach_client busy
+wait_for "attached busy" || fail "open: test client did not attach"
+TM_TERMINAL="$WORK/bin/gnome-terminal" q tm open
+log=$WORK/gnome-terminal.log
+# Order follows "tmux ls" (alphabetical): only the first call opens a window.
+{ [ "$(wc -l < "$log")" = 2 ] && head -1 "$log" | grep -q -- '^--window ' && [ "$(grep -c -- '^--tab ' "$log")" = 1 ] \
+  && grep -qx -- '--[a-z]* -- env -u TMUX -u TMUX_PANE tmux attach-session -t =oa' "$log" \
+  && grep -qx -- '--[a-z]* -- env -u TMUX -u TMUX_PANE tmux attach-session -t =o b' "$log"; } \
+  && ok "open: free sessions only, first in a window, the rest in tabs, TMUX unset" || fail "open: wrong calls: $(tr '\n' '|' < "$log")"
+: > "$log"; TM_TERMINAL="$WORK/bin/gnome-terminal" q tm open --all
+[ "$(wc -l < "$log")" = 3 ] && grep -q '=busy$' "$log" && ok "open --all: includes sessions in use" || fail "open --all: $(tr '\n' '|' < "$log")"
+: > "$log"; TM_TERMINAL="$WORK/bin/gnome-terminal" q tm open "o b"
+[ "$(cat "$log")" = "--window -- env -u TMUX -u TMUX_PANE tmux attach-session -t =o b" ] && ok "open NAME: only that session" || fail "open NAME: $(cat "$log")"
+TM_TERMINAL="$WORK/bin/gnome-terminal" q tm open nope && fail "open: a missing session should fail" || ok "open: missing session fails"
+TM_TERMINAL="$WORK/bin/xfce4-terminal" q tm open oa
+grep -qx -- '--window -x env -u TMUX -u TMUX_PANE tmux attach-session -t =oa' "$WORK/xfce4-terminal.log" \
+  && ok "open: xfce4-terminal" || fail "open: xfce4-terminal wrong call"
+TM_TERMINAL="$WORK/bin/xterm" q tm open oa
+wait_for "[ -s '$WORK/xterm.log' ]"
+grep -qx -- '-e env -u TMUX -u TMUX_PANE tmux attach-session -t =oa' "$WORK/xterm.log" \
+  && ok "open: any other terminal gets -e COMMAND" || fail "open: generic terminal wrong call"
+TM_TERMINAL=no-such-terminal q tm open oa && fail "open: a missing terminal should fail" || ok "open: missing terminal fails"
+tmux kill-server 2>/dev/null
+
+# --- kill-all asks first ----------------------------------------------------
+q tm create keep
+echo n | q tm kill-all
+tmux has-session -t =keep 2>/dev/null && ok "kill-all: 'n' keeps everything" || fail "kill-all: killed without confirmation"
+echo | q tm kill-all
+tmux has-session -t =keep 2>/dev/null && ok "kill-all: Enter cancels" || fail "kill-all: Enter killed everything"
+echo y | q tm kill-all
+tmux has-session -t =keep 2>/dev/null && fail "kill-all: 'y' did not kill" || ok "kill-all: 'y' kills everything"
+
+# --- conf: link, idempotent, never overwrites a backup ----------------------
+q tm conf
+[ "$(readlink -f "$HOME/.tmux.conf")" = "$REPO/tmux.conf" ] && ok "conf links tmux.conf" || fail "conf link wrong"
+q tm conf
+[ ! -e "$HOME/.tmux.conf.bak" ] && ok "conf is idempotent (no .bak)" || fail "conf made a .bak on 2nd run"
+rm "$HOME/.tmux.conf"; echo mine > "$HOME/.tmux.conf"; echo old-backup > "$HOME/.tmux.conf.bak"
+q tm conf
+{ [ "$(cat "$HOME/.tmux.conf.bak")" = old-backup ] && [ "$(cat "$HOME"/.tmux.conf.bak.* 2>/dev/null)" = mine ]; } \
+  && ok "conf: keeps the older .bak, saves the new one aside" || fail "conf: overwrote an older .bak"
+rm -f "$HOME"/.tmux.conf.bak.*
+
+# --- link: tm in ~/.local/bin, completions, old alias removed ---------------
+printf '%s\n' "export FOO=1" "alias tm='make --no-print-directory -C \"/old/place\"'" "alias ll='ls -l'" > "$HOME/.bashrc"
+q tm link; q tm link
+[ "$(readlink -f "$HOME/.local/bin/tm")" = "$REPO/bin/tm" ] && ok "link: ~/.local/bin/tm points to the repo" || fail "link: tm not linked"
+[ "$(readlink -f "$XDG_DATA_HOME/bash-completion/completions/tm")" = "$REPO/completions/tm.bash" ] \
+  && ok "link: bash completion installed" || fail "link: bash completion missing"
+{ ! grep -q "^alias tm=" "$HOME/.bashrc" && grep -q "^export FOO=1$" "$HOME/.bashrc" && grep -q "^alias ll=" "$HOME/.bashrc"; } \
+  && ok "link: removes only the old make alias from ~/.bashrc" || fail "link: ~/.bashrc edited wrongly"
+grep -q "^alias tm='make" "$HOME/.bashrc.tm-backup" && ok "link: ~/.bashrc backup kept" || fail "link: no ~/.bashrc backup"
+echo "not mine" > "$WORK/other"; rm "$HOME/.local/bin/tm"; cp "$WORK/other" "$HOME/.local/bin/tm"
+q tm link && fail "link: should refuse to replace a real file" || ok "link: leaves a foreign ~/.local/bin/tm alone"
+rm "$HOME/.local/bin/tm"; q tm link
+
+# --- completion -------------------------------------------------------------
+export PATH="$HOME/.local/bin:$PATH"
+q tm create "a b"; q tm create abc
+comp() { bash -c 'source "$1"; shift; COMP_WORDS=("$@"); COMP_CWORD=$(( $# - 1 )); _tm; printf "%s\n" "${COMPREPLY[@]}"' _ "$REPO/completions/tm.bash" "$@"; }
+[ "$(comp tm att)" = attach ] && ok "bash completion: commands" || fail "bash completion: commands ($(comp tm att))"
+[ "$(comp tm kill a | sort | tr '\n' ' ')" = 'a\ b abc ' ] && ok "bash completion: session names, spaces escaped" || fail "bash completion: sessions ($(comp tm kill a | tr '\n' ' '))"
+[ "$(comp tm open --a)" = --all ] && ok "bash completion: open --all" || fail "bash completion: open flags"
+for s in bash zsh fish; do [ -n "$(tm completion $s)" ] || fail "completion $s printed nothing"; done
+q tm completion tcsh && fail "completion: unknown shell should fail" || ok "completion: prints bash/zsh/fish, refuses others"
+if command -v zsh >/dev/null; then check "zsh completion parses" zsh -n "$REPO/completions/_tm"; fi
+if command -v fish >/dev/null; then check "fish completion parses" fish -n "$REPO/completions/tm.fish"; fi
+tmux kill-server 2>/dev/null
+
+# --- boot: a copy of the unit with this machine's tmux path ----------------
+# systemctl/loginctl are stubbed: CI has no user systemd, and we only check what lands on disk.
+printf '#!/bin/sh\nexit 0\n' | tee "$WORK/bin/systemctl" > "$WORK/bin/loginctl"
+chmod +x "$WORK/bin/systemctl" "$WORK/bin/loginctl"
+mkdir -p "$HOME/.tmux/plugins/tmux-resurrect"
+unit="$HOME/.config/systemd/user/tmux.service"
+mkdir -p "$(dirname "$unit")" && ln -s "$REPO/tmux.service" "$unit"   # an old install: a link to the repo
+PATH="$WORK/bin:$PATH" q tm boot
+{ [ -f "$unit" ] && [ ! -L "$unit" ] && grep -q "exec $(command -v tmux) new-session -d'$" "$unit" && ! grep -q @TMUX@ "$unit"; } \
+  && ok "boot: unit is a plain copy with this tmux's path" || fail "boot: wrong unit"
+[ "$(stat -c %a "$unit")" = 644 ] && ok "boot: unit is 644" || fail "boot: unit mode $(stat -c %a "$unit")"
+
+# --- doctor -----------------------------------------------------------------
+out=$(PATH="$WORK/bin:$PATH" tm doctor 2>&1)
+{ echo "$out" | grep -q "ok    ~/.tmux.conf -> repo" && echo "$out" | grep -q "ok    ~/.local/bin/tm -> repo" \
+  && echo "$out" | grep -q "FAIL  plugins not installed"; } \
+  && ok "doctor: reports what is set up and what is not" || fail "doctor output: $out"
+PATH="$WORK/bin:$PATH" q tm doctor && fail "doctor: should fail while something is wrong" || ok "doctor: exit status 1 on FAIL"
+
+# --- uninstall undoes setup, keeps data -------------------------------------
+echo old-conf > "$HOME/.tmux.conf.bak"
+mkdir -p "$XDG_DATA_HOME/tmux/resurrect"; echo save > "$XDG_DATA_HOME/tmux/resurrect/last"
+echo n | PATH="$WORK/bin:$PATH" q tm uninstall
+[ -L "$HOME/.local/bin/tm" ] && ok "uninstall: 'n' cancels" || fail "uninstall: 'n' removed things"
+echo y | PATH="$WORK/bin:$PATH" q tm uninstall
+{ [ ! -e "$unit" ] && [ ! -e "$HOME/.local/bin/tm" ] && [ ! -e "$XDG_DATA_HOME/bash-completion/completions/tm" ] \
+  && [ "$(cat "$HOME/.tmux.conf")" = old-conf ] && [ -f "$XDG_DATA_HOME/tmux/resurrect/last" ] && [ -d "$HOME/.tmux/plugins" ]; } \
+  && ok "uninstall: removes unit and links, restores the old conf, keeps plugins and saves" || fail "uninstall: wrong result"
+rm -rf "$HOME/.tmux" "$HOME/.tmux.conf" "$XDG_DATA_HOME/tmux"
+q tm conf; q tm link
+
+# --- ui-install: downloads the pinned brasa-ui, refuses a changed one --------
+# A copy of tm pinned to a fake local release (file://), so no network. Its repo is not the one linked
+# in ~/.local/bin, so its uninstall below leaves those links alone.
+case $(uname -m) in aarch64 | arm64) ui_arch=aarch64 ;; *) ui_arch=x86_64 ;; esac
+mkdir -p "$WORK/pin/bin" "$WORK/rel/v9.9.9"
+ui_file="$WORK/rel/v9.9.9/brasa-ui-$ui_arch-linux"
+printf '#!/bin/sh\necho fake brasa-ui\n' > "$ui_file"
+ui_sha=$(sha256sum < "$ui_file" | cut -d' ' -f1)
+pin_tm() { # pin_tm VERSION SHA: writes the pinned copy
+  sed -e "s|^UI_VERSION=.*|UI_VERSION=$1|" -e "s|^UI_SHA256_X86_64=.*|UI_SHA256_X86_64=$2|" \
+    -e "s|^UI_SHA256_AARCH64=.*|UI_SHA256_AARCH64=$2|" -e "s|^UI_BASE=.*|UI_BASE=file://$WORK/rel|" \
+    "$REPO/bin/tm" > "$WORK/pin/bin/tm"
+  chmod +x "$WORK/pin/bin/tm"
+}
+pt() { "$WORK/pin/bin/tm" "$@"; }
+ui_dest="$HOME/.local/bin/brasa-ui"
+leftovers() { find "$HOME/.local/bin" -name '.brasa-ui.*' | grep -q .; }
+
+pin_tm "" ""
+out=$(pt ui-install 2>&1) && fail "ui-install: should refuse with nothing pinned" \
+  || { echo "$out" | grep -q 'no prebuilt brasa-ui pinned' && ok "ui-install: nothing pinned, says to build it" || fail "ui-install: message ($out)"; }
+pin_tm 9.9.9 "$ui_sha"
+q pt ui-install && [ -x "$ui_dest" ] && cmp -s "$ui_file" "$ui_dest" && ! leftovers \
+  && ok "ui-install: downloads the pinned brasa-ui into ~/.local/bin" || fail "ui-install: not installed right"
+pt ui-install | grep -q 'already installed' && ok "ui-install: second run sees it is up to date" || fail "ui-install: downloaded again"
+pt doctor 2>/dev/null | grep -q "ok    brasa-ui (tm ui): $ui_dest" && ok "doctor: brasa-ui installed and pinned" || fail "doctor: brasa-ui not reported ok"
+echo '# changed' >> "$ui_dest"
+pt doctor 2>/dev/null | grep -q 'brasa-ui differs from the pinned 9.9.9' && ok "doctor: notices a brasa-ui that differs from the pin" || fail "doctor: missed a changed brasa-ui"
+rm -f "$ui_dest"
+echo '# tampered' >> "$ui_file"
+out=$(pt ui-install 2>&1) && fail "ui-install: should refuse a file that does not match its SHA256" \
+  || { echo "$out" | grep -q 'does not match its pinned SHA256' && [ ! -e "$ui_dest" ] && ! leftovers \
+    && ok "ui-install: refuses a changed download, installs nothing, leaves no temp file" || fail "ui-install: tampered file ($out)"; }
+rm -f "$ui_file"
+out=$(pt ui-install 2>&1) && fail "ui-install: should fail when the download fails" \
+  || { echo "$out" | grep -q 'Download failed' && ! leftovers && ok "ui-install: a failed download leaves nothing" || fail "ui-install: failed download ($out)"; }
+printf '#!/bin/sh\necho riscv64\n' > "$WORK/bin/uname"; chmod +x "$WORK/bin/uname"
+out=$(PATH="$WORK/bin:$PATH" pt ui-install 2>&1) && fail "ui-install: should refuse an unknown CPU" \
+  || { echo "$out" | grep -q 'No prebuilt brasa-ui for riscv64' && ok "ui-install: unknown CPU, says to build it" || fail "ui-install: unknown CPU ($out)"; }
+rm -f "$WORK/bin/uname"
+# uninstall removes the downloaded file, but never a link someone put there (to a build, say).
+printf '#!/bin/sh\n' > "$ui_dest"
+echo y | q pt uninstall
+[ ! -e "$ui_dest" ] && ok "uninstall: removes the downloaded brasa-ui" || fail "uninstall: kept brasa-ui"
+ln -s "$WORK/bin/fake-ui" "$ui_dest"
+echo y | q pt uninstall
+[ -L "$ui_dest" ] && ok "uninstall: keeps a brasa-ui link it did not make" || fail "uninstall: removed a link it did not make"
+rm -f "$ui_dest"
+[ -L "$HOME/.local/bin/tm" ] && ok "ui-install tests left the real tm link alone" || { fail "tm link lost"; q tm link; }
+
+# --- pre-push hook: no personal data or secrets in a push -------------------
+if command -v git >/dev/null; then
+  g() { git -c user.name=t -c user.email=hook-test@example.org -c init.defaultBranch=main "$@"; }
+  q g init -q --bare "$WORK/hook-remote.git"
+  q g init -q "$WORK/hook"
+  q git -C "$WORK/hook" config core.hooksPath "$REPO/.githooks"
+  q git -C "$WORK/hook" remote add origin "$WORK/hook-remote.git"
+  hook_push() { # hook_push FILE-CONTENT: commits it and pushes; status of the push
+    printf '%s\n' "$1" > "$WORK/hook/f"; q g -C "$WORK/hook" add f; q g -C "$WORK/hook" commit -qm change
+    git -C "$WORK/hook" push -q origin HEAD:main >/dev/null 2>&1
+  }
+  hook_push "nothing personal here" && ok "pre-push: a clean push goes through" || fail "pre-push: blocked a clean push"
+  hook_push "log at $HOME/notes.txt" && fail "pre-push: let the home path through" || ok "pre-push: blocks this machine's home path"
+  q git -C "$WORK/hook" reset -q --hard origin/main
+  hook_push "see https://claude"".ai/artifact/abc" && fail "pre-push: let a claude.ai link through" || ok "pre-push: blocks claude.ai links"
+  q git -C "$WORK/hook" reset -q --hard origin/main
+  q tm create hookprivatesess
+  hook_push "worked on hookprivatesess today" && fail "pre-push: let a running session's name through" || ok "pre-push: blocks names of the sessions running here"
+  q tm kill hookprivatesess
+  q git -C "$WORK/hook" reset -q --hard origin/main
+  q tm create obs
+  hook_push "jobs: the word obs inside jobs is fine" && ok "pre-push: whole words only (short names ignored)" || fail "pre-push: false positive on a common word"
+  q tm kill obs
+fi
+
+# --- update: pulls and runs the new version -------------------------------
+if command -v git >/dev/null; then
+  g() { git -c user.name=t -c user.email=t@t -c init.defaultBranch=main -c advice.detachedHead=false "$@"; }
+  mkdir -p "$WORK/up"
+  cp -r "$REPO/bin" "$REPO/completions" "$REPO/tmux.conf" "$REPO/tmux.service" "$WORK/up/"
+  q g -C "$WORK/up" init; q g -C "$WORK/up" add -A; q g -C "$WORK/up" commit -m one
+  q g clone "$WORK/up" "$WORK/clone"
+  echo "# new" >> "$WORK/up/tmux.conf"; q g -C "$WORK/up" commit -am two
+  q "$WORK/clone/bin/tm" update
+  [ "$(git -C "$WORK/clone" rev-parse HEAD)" = "$(git -C "$WORK/up" rev-parse HEAD)" ] && ok "update: pulls the repo" || fail "update: did not pull"
+  echo "# local" >> "$WORK/clone/tmux.conf"; q g -C "$WORK/clone" commit -am local
+  echo "# diverged" >> "$WORK/up/tmux.service"; q g -C "$WORK/up" commit -am three
+  q "$WORK/clone/bin/tm" update && fail "update: a diverged repo should fail" || ok "update: refuses to merge (fast-forward only)"
+fi
+
+# --- save hook: claude panes get their own conversation, a missing folder is kept ------------
+# A fake "claude" (not exec'd, so ps shows it as the pane's command) logs how it was started and,
+# when $WORK/claude-id exists, writes the per-process file real claude keeps (~/.claude/sessions/PID.json).
+mkdir -p "$WORK/fakebin" "$WORK/saves"
+cat > "$WORK/fakebin/claude" <<EOS
+#!/bin/sh
+if [ -f "$WORK/claude-id" ]; then
+  mkdir -p "\$HOME/.claude/sessions"
+  printf '{"pid":%s,"sessionId":"%s","cwd":"/x"}' \$\$ "\$(cat "$WORK/claude-id")" > "\$HOME/.claude/sessions/\$\$.json"
+fi
+# Logged last: once the line is there, the session file is written too (the tests wait on it).
+echo "args:\$*" >> "$WORK/claude.log"
+sleep 600
+EOS
+chmod +x "$WORK/fakebin/claude"
+tmux kill-server 2>/dev/null
+id_a=aaaaaaaa-1111-2222-3333-444444444444
+echo "$id_a" > "$WORK/claude-id"
+tmux new-session -d -s c1 -c "$WORK"
+tmux send-keys -t =c1: "PATH='$WORK/fakebin':\$PATH claude --continue --model x" Enter
+wait_for "grep -qx 'args:--continue --model x' '$WORK/claude.log' 2>/dev/null" || fail "save hook: fake claude 1 did not start"
+# An ID that is not a plain UUID is never written into the save (it is typed into a shell on restore).
+echo "x; touch $WORK/pwned4" > "$WORK/claude-id"
+tmux new-session -d -s c2 -c "$WORK"
+tmux send-keys -t =c2: "PATH='$WORK/fakebin':\$PATH claude" Enter
+wait_for "grep -qx 'args:' '$WORK/claude.log' 2>/dev/null" || fail "save hook: fake claude 2 did not start"
+wait_for "[ \$(ls '$HOME/.claude/sessions' | wc -l) = 2 ]"
+rm -f "$WORK/claude-id"
+# c8: resurrect reads its fields with IFS=tab, and bash merges runs of tabs: an empty pane title
+# shifts every later field one place left (folder "1", command the pane's PID, full command empty).
+id_c=cccccccc-1111-2222-3333-444444444444
+echo "$id_c" > "$WORK/claude-id"
+tmux new-session -d -s c8 -c "$WORK"
+tmux send-keys -t =c8: "PATH='$WORK/fakebin':\$PATH claude --model y" Enter
+wait_for "grep -qx 'args:--model y' '$WORK/claude.log' 2>/dev/null" || fail "save hook: fake claude 8 did not start"
+rm -f "$WORK/claude-id"
+wi() { tmux display -p -t "=$1:" '#{window_index} #{pane_index}'; }
+T=$'\t'
+printf '%s\n' "pane${T}c3${T}1${T}1${T}:*${T}1${T}t${T}:$WORK/gone\\ dir${T}1${T}bash${T}:" \
+  "pane${T}c4${T}1${T}1${T}:*${T}1${T}t${T}:$WORK/gone2${T}1${T}bash${T}:" \
+  "pane${T}c5${T}1${T}1${T}:*${T}1${T}t${T}:$WORK${T}1${T}bash${T}:" \
+  "pane${T}c9${T}1${T}1${T}:*${T}1${T}t${T}:$WORK${T}1${T}claude${T}:claude --model z --resume $id_c" \
+  "pane${T}c11${T}1${T}1${T}:*${T}1${T}t${T}:$WORK${T}1${T}vim${T}:vim notes" > "$WORK/saves/old.txt"
+ln -s old.txt "$WORK/saves/last"
+read -r w1 p1 <<<"$(wi c1)"; read -r w2 p2 <<<"$(wi c2)"; read -r w8 p8 <<<"$(wi c8)"
+printf '%s\n' "pane${T}c1${T}${w1}${T}1${T}:*${T}${p1}${T}${T}:$WORK${T}1${T}claude${T}:claude --continue --model x" \
+  "pane${T}c2${T}${w2}${T}1${T}:*${T}${p2}${T}t${T}:$WORK${T}1${T}claude${T}:claude" \
+  "pane${T}c3${T}1${T}1${T}:*${T}1${T}t${T}:$HOME${T}1${T}bash${T}:" \
+  "pane${T}c4${T}1${T}1${T}:*${T}1${T}t${T}:$WORK${T}1${T}bash${T}:" \
+  "pane${T}c5${T}1${T}1${T}:*${T}1${T}t${T}:$HOME${T}1${T}bash${T}:" \
+  "pane${T}c6${T}1${T}1${T}:*${T}1${T}t${T}:$WORK${T}1${T}sh${T}:/bin/sh /opt/x/claude -c --resume=old" \
+  "pane${T}c7${T}1${T}1${T}:*${T}1${T}t${T}:$WORK${T}1${T}vim${T}:vim claude" \
+  "pane${T}c8${T}${w8}${T}1${T}:*${T}${p8}${T}:$WORK${T}1${T}claude${T}$(tmux display -p -t =c8: '#{pane_pid}')${T}:" \
+  "pane${T}c9${T}1${T}1${T}:*${T}1${T}t${T}:$WORK${T}1${T}claude${T}:[claude] <defunct>" \
+  "pane${T}c10${T}1${T}1${T}:*${T}1${T}t${T}:$WORK${T}1${T}claude${T}:[claude] <defunct>" \
+  "pane${T}c11${T}1${T}1${T}:*${T}1${T}t${T}:$WORK${T}1${T}vim${T}:[vim] <defunct>" \
+  "window${T}c1${T}1${T}:claude${T}1${T}:*${T}layout${T}:" "state${T}c1${T}" > "$WORK/saves/new.txt"
+cp "$WORK/saves/new.txt" "$WORK/saves/orig.txt"
+q tm _save-hook "$WORK/saves/new.txt"
+line() { grep -P "^pane\t$1\t" "$WORK/saves/new.txt"; }
+[ "$(line c1 | cut -f11)" = ":claude --model x --resume $id_a" ] && ok "save hook: claude saved as --resume ID, other args kept" \
+  || fail "save hook: c1 is '$(line c1 | cut -f11)'"
+[ "$(line c2 | cut -f11)" = ":claude --continue" ] && [ ! -e "$WORK/pwned4" ] \
+  && ok "save hook: an ID that is not a UUID falls back to --continue" || fail "save hook: c2 is '$(line c2 | cut -f11)'"
+# restore.sh reads the save the same way, so an empty title would shift the line there: it gets one.
+[ -n "$(line c1 | cut -f7)" ] && [ "$(line c1 | cut -f8)" = ":$WORK" ] && [ "$(line c1 | awk -F'\t' '{print NF}')" = 11 ] \
+  && ok "save hook: an empty pane title is filled in, fields in place" || fail "save hook: c1 is '$(line c1)'"
+[ "$(line c8 | awk -F'\t' '{print NF}')" = 11 ] && [ -n "$(line c8 | cut -f7)" ] && [ "$(line c8 | cut -f8)" = ":$WORK" ] \
+  && [ "$(line c8 | cut -f9)" = 1 ] && [ "$(line c8 | cut -f10)" = claude ] \
+  && ok "save hook: a line shifted by an empty pane title is put back in place" || fail "save hook: c8 is '$(line c8)'"
+[ "$(line c8 | cut -f11)" = ":claude --model y --resume $id_c" ] \
+  && ok "save hook: the shifted line's command comes back from its PID (claude --resume ID)" || fail "save hook: c8 command is '$(line c8 | cut -f11)'"
+[ "$(line c3 | cut -f8)" = ":$WORK/gone\\ dir" ] && ok "save hook: a pane that fell back to ~ keeps its missing folder" \
+  || fail "save hook: c3 folder is '$(line c3 | cut -f8)'"
+[ "$(line c4 | cut -f8)" = ":$WORK" ] && ok "save hook: a real change of folder is saved" || fail "save hook: c4 folder is '$(line c4 | cut -f8)'"
+[ "$(line c5 | cut -f8)" = ":$HOME" ] && ok "save hook: moving to ~ is saved when the old folder still exists" \
+  || fail "save hook: c5 folder is '$(line c5 | cut -f8)'"
+[ "$(line c6 | cut -f11)" = ":claude --resume=old" ] && ok "save hook: claude run by an interpreter; a --resume without a known ID is kept" \
+  || fail "save hook: c6 is '$(line c6 | cut -f11)'"
+[ "$(line c7 | cut -f11)" = ":vim claude" ] && ok "save hook: 'vim claude' is not a claude pane" || fail "save hook: c7 is '$(line c7 | cut -f11)'"
+# On shutdown claude can die before the save: ps shows it as "[claude] <defunct>" and the pane came back
+# as a bare shell. It is still a claude pane; the previous save has its command (and its conversation).
+[ "$(line c9 | cut -f11)" = ":claude --model z --resume $id_c" ] \
+  && ok "save hook: a claude that died before the save keeps the previous save's command" || fail "save hook: c9 is '$(line c9 | cut -f11)'"
+[ "$(line c10 | cut -f11)" = ":claude --continue" ] \
+  && ok "save hook: a dead claude with no previous save comes back as claude --continue" || fail "save hook: c10 is '$(line c10 | cut -f11)'"
+[ "$(line c11 | cut -f11)" = ":[vim] <defunct>" ] \
+  && ok "save hook: a dead process that is not claude is left alone" || fail "save hook: c11 is '$(line c11 | cut -f11)'"
+diff <(grep -v '^pane' "$WORK/saves/orig.txt") <(grep -v '^pane' "$WORK/saves/new.txt") >/dev/null \
+  && ok "save hook: window and state lines untouched" || fail "save hook: changed other lines"
+q tm _save-hook "$WORK/saves/missing.txt" && ok "save hook: a missing file is a no-op" || fail "save hook: failed on a missing file"
+tmux kill-server 2>/dev/null
+: > "$WORK/claude.log"; rm -rf "$HOME/.claude"
+
+# --- ls shows the folder, create warns about ~ ------------------------------
+mkdir -p "$WORK/lsdir"
+q tm create lsd "$WORK/lsdir"
+tm ls | grep -q "lsd: 1 window(s), free, $WORK/lsdir$" && ok "ls: shows each session's folder" || fail "ls: $(tm ls)"
+out=$(cd "$HOME" && tm create inhome 2>&1)
+echo "$out" | grep -q "starts in ~" && ok "create without DIR in ~: warns" || fail "create in ~: no warning ($out)"
+tm ls | grep -q "inhome: .*, ~$" && ok "ls: shows ~ for the home folder" || fail "ls: home not shown as ~"
+out=$(cd "$WORK" && tm create elsewhere 2>&1)
+echo "$out" | grep -q "starts in ~" && fail "create outside ~: warned anyway" || ok "create without DIR outside ~: no warning"
+tmux kill-server 2>/dev/null
+
+# --- ui: brasa-ui runs through this tm, in a terminal ------------------------
+# A fake brasa-ui logs what it got. script gives tm ui the terminal it asks for.
+printf '#!/bin/sh\necho "BRASA_TM=$BRASA_TM args=$#" > "%s/ui.log"\n' "$WORK" > "$WORK/bin/fake-ui"
+chmod +x "$WORK/bin/fake-ui"
+out=$(BRASA_UI="$WORK/bin/fake-ui" tm ui </dev/null 2>&1) && fail "ui: should refuse without a terminal" \
+  || { echo "$out" | grep -q 'needs a terminal' && ok "ui: refuses without a terminal" || fail "ui: no-terminal message ($out)"; }
+BRASA_UI="$WORK/bin/fake-ui" script -qec "'$REPO/bin/tm' ui" /dev/null >/dev/null 2>&1
+grep -qx "BRASA_TM=$REPO/bin/tm args=0" "$WORK/ui.log" 2>/dev/null && ok "ui: runs brasa-ui with BRASA_TM set to this tm" \
+  || fail "ui: fake brasa-ui not run right ($(cat "$WORK/ui.log" 2>/dev/null))"
+out=$(BRASA_UI="$WORK/nope" script -qec "'$REPO/bin/tm' ui" /dev/null 2>&1)
+echo "$out" | grep -q 'brasa-ui is not installed' && ok "ui: explains how to get brasa-ui when missing" || fail "ui: missing binary message ($out)"
+tm doctor 2>/dev/null | grep -q 'brasa-ui' && ok "doctor: reports brasa-ui" || fail "doctor: no brasa-ui line"
+
+# The real interface, when "make ui" built it: its screen, n (create through tm) and q.
+ui_real="$REPO/ui/target/release/brasa-ui"
+if [ -x "$ui_real" ] && "$ui_real" --version >/dev/null 2>&1; then
+  q tm create uilisted
+  tmux new-session -d -s uiscreen -x 120 -y 30 "BRASA_TM='$REPO/bin/tm' '$ui_real'"
+  screen() { tmux capture-pane -p -t =uiscreen: 2>/dev/null; }
+  wait_for 'screen | grep -q "Sessions"' && ok "ui: brasa-ui draws its screen" || fail "ui: no screen ($(screen | head -3))"
+  wait_for 'screen | grep -q uilisted' && ok "ui: lists the sessions" || fail "ui: session missing from the list"
+  tmux send-keys -t =uiscreen: n; tmux send-keys -t =uiscreen: -l made-by-ui; tmux send-keys -t =uiscreen: Enter Enter
+  wait_for 'tmux has-session -t =made-by-ui 2>/dev/null' && ok "ui: n creates a session through tm" || fail "ui: n did not create ($(screen | tail -2))"
+  tmux send-keys -t =uiscreen: q
+  wait_for '! tmux has-session -t =uiscreen 2>/dev/null' && ok "ui: q quits" || fail "ui: q did not quit"
+  q tm kill uilisted; q tm kill made-by-ui
+else
+  echo "skip - brasa-ui not built (make ui): its screen tests did not run"
+fi
+
+# --- tmux.conf ---------------------------------------------------------------
+grep -q "^set -g @continuum-boot 'on'" "$REPO/tmux.conf" \
+  && ok "tmux.conf sets @continuum-boot on" || fail "tmux.conf lost @continuum-boot on"
+cfg_err=$(tmux -L cfgcheck -f /dev/null new-session -d \; source-file "$REPO/tmux.conf" 2>&1)
+cfg_rc=$?
+[ "$cfg_rc" = 0 ] && [ -z "$cfg_err" ] && ok "tmux.conf loads on $(tmux -V)" || fail "tmux.conf errors on $(tmux -V): $cfg_err"
+[ "$(tmux -L cfgcheck show -gv base-index)" = 1 ] && ok "tmux.conf: windows start at 1" || fail "tmux.conf: base-index not 1"
+tmux -L cfgcheck kill-server 2>/dev/null
+# The per-machine file is loaded.
+echo "set -g @tm-local-test yes" > "$HOME/.tmux.local.conf"
+tmux -L cfgcheck -f "$REPO/tmux.conf" new-session -d
+[ "$(tmux -L cfgcheck show -gv @tm-local-test 2>/dev/null)" = yes ] && ok "tmux.conf loads ~/.tmux.local.conf" || fail "\$HOME/.tmux.local.conf not loaded"
+tmux -L cfgcheck kill-server 2>/dev/null
+rm "$HOME/.tmux.local.conf"
+
+# --- network: plugins, pinned commits, save and restore ---------------------
+if [ "${RUN_NETWORK:-0}" = 1 ]; then
+  q tm plugins && ok "plugins install" || fail "plugins install"
+  for p in "tpm TPM" "tmux-resurrect RESURRECT" "tmux-continuum CONTINUUM"; do
+    read -r dir var <<<"$p"
+    want=$(sed -n "s/^${var}_SHA=//p" "$REPO/bin/tm")
+    got=$(git -C "$HOME/.tmux/plugins/$dir" rev-parse HEAD 2>/dev/null)
+    [ -n "$want" ] && [ "$want" = "$got" ] && ok "$dir pinned to $want" || fail "$dir not on pinned commit"
+  done
+  [ "$(stat -c %a "$XDG_DATA_HOME/tmux/resurrect")" = 700 ] && ok "resurrect dir is 700" || fail "resurrect dir not 700"
+  out=$(PATH="$WORK/bin:$PATH" tm doctor 2>&1)
+  echo "$out" | grep -q "ok    plugins on the pinned commits" && ok "doctor: plugins ok after tm plugins" || fail "doctor after plugins: $out"
+
+  # The fake "claude" from the save hook tests, without an ID file first: saved and relaunched as --continue.
+  # The boot service's own commands, run with no locale at all (as under a systemd without LANG):
+  # tmux then prints tabs as "_" and resurrect used to write empty saves. %h and $$ as systemd expands them.
+  unit_cmd() { tm _unit | sed -n "s/^$1=//p" | sed "s|%h|$HOME|g; s/\$\$/\$/g"; }
+  nolocale() { env -u LANG -u LC_ALL -u LC_CTYPE PATH="$WORK/fakebin:$PATH" "$@"; }
+  saved() { grep -qP "^pane\twork\t" "$XDG_DATA_HOME/tmux/resurrect/last" 2>/dev/null; }
+  # continuum skips the restore when any other tmux process is around (it counts them),
+  # so a server that is still exiting would make a restore test flaky: wait for it to be gone.
+  no_tmux() { tmux kill-server 2>/dev/null; wait_for "! pgrep -u $(id -u) '^tmux' >/dev/null"; }
+  no_tmux
+  nolocale sh -c "$(unit_cmd ExecStart)"
+  tmux rename-session -t =0 work && tmux send-keys -t =work: "cd '$WORK' && claude" Enter
+  wait_for "grep -qx 'args:' '$WORK/claude.log' 2>/dev/null" || fail "fake claude did not start"
+  nolocale sh -c "$(unit_cmd ExecStop)"
+  saved && ok "boot service save (ExecStop) works without a locale" || fail "ExecStop wrote an empty save"
+  tmux kill-server 2>/dev/null
+  # The boot service start: a bare server, continuum restores the save into it.
+  nolocale sh -c "$(unit_cmd ExecStart)"
+  wait_for "tmux has-session -t =work 2>/dev/null" && ok "restore at server start (continuum, no locale)" || fail "work not restored at start"
+  wait_for "grep -qx 'args:--continue' '$WORK/claude.log'" && ok "restore: claude relaunched as 'claude --continue'" \
+    || fail "claude not relaunched with --continue: $(tr '\n' '|' < "$WORK/claude.log")"
+  { tmux has-session -t =work 2>/dev/null && wait_for "! tmux has-session -t =0 2>/dev/null"; } \
+    && ok "restore: the boot service's unnamed session is removed" || fail "session 0 left behind"
+  # With the ID file claude keeps per process, the save has "--resume ID" and that is what comes back.
+  id_b=bbbbbbbb-1111-2222-3333-444444444444
+  echo "$id_b" > "$WORK/claude-id"
+  tmux respawn-pane -k -t =work: -c "$WORK"
+  tmux send-keys -t =work: "PATH='$WORK/fakebin':\$PATH claude" Enter
+  wait_for "[ -n \"\$(ls '$HOME/.claude/sessions' 2>/dev/null)\" ]" || fail "fake claude wrote no session file"
+  rm -f "$WORK/claude-id"
+  nolocale sh -c "$(unit_cmd ExecStop)"
+  grep -qP "^pane\twork\t.*\t:claude --resume $id_b$" "$XDG_DATA_HOME/tmux/resurrect/last" \
+    && ok "save (resurrect + hook): claude saved as --resume ID" || fail "save: $(grep -P '^pane' "$XDG_DATA_HOME/tmux/resurrect/last")"
+  no_tmux
+  nolocale sh -c "$(unit_cmd ExecStart)"
+  wait_for "grep -qx 'args:--resume $id_b' '$WORK/claude.log'" && ok "restore: claude relaunched with its own conversation (--resume ID)" \
+    || fail "claude not relaunched with --resume: $(tr '\n' '|' < "$WORK/claude.log")"
+  wait_for "! tmux has-session -t =0 2>/dev/null"
+  # A pane with an empty title (claude leaves it so at times): resurrect shifted its line and the
+  # restore opened it in ~ with a bare shell. It must come back in its folder, with claude.
+  mkdir -p "$WORK/notitle"
+  tmux respawn-pane -k -t =work: -c "$WORK/notitle"
+  tmux select-pane -t =work: -T ''
+  : > "$WORK/claude.log"
+  tmux send-keys -t =work: "PATH='$WORK/fakebin':\$PATH claude" Enter
+  wait_for "grep -qx 'args:' '$WORK/claude.log'" || fail "fake claude (empty title) did not start"
+  : > "$WORK/claude.log"
+  nolocale sh -c "$(unit_cmd ExecStop)"
+  no_tmux
+  nolocale sh -c "$(unit_cmd ExecStart)"
+  wait_for "[ \"\$(tmux display -p -t =work: '#{pane_current_path}' 2>/dev/null)\" = '$WORK/notitle' ]" \
+    && ok "restore: a pane with an empty title comes back in its folder" \
+    || fail "empty title: restored in '$(tmux display -p -t =work: '#{pane_current_path}' 2>/dev/null)'; save: $(grep -P '^pane' "$XDG_DATA_HOME/tmux/resurrect/last")"
+  wait_for "grep -qx 'args:--continue' '$WORK/claude.log'" && ok "restore: a pane with an empty title gets claude back" \
+    || fail "empty title: claude not relaunched: $(tr '\n' '|' < "$WORK/claude.log")"
+  wait_for "! tmux has-session -t =0 2>/dev/null"
+  rm -f "$XDG_DATA_HOME/tmux/resurrect/last"
+  nolocale "$REPO/bin/tm" save >/dev/null 2>&1; saved && ok "tm save works without a locale" || fail "tm save wrote an empty save"
+  no_tmux; nolocale "$REPO/bin/tm" restore >/dev/null 2>&1
+  wait_for "tmux has-session -t =work 2>/dev/null" && ok "tm restore: brings back a killed session" || fail "tm restore failed"
+  # tm restore keeps continuum out with its halt file (both restoring at once killed the server): gone after.
+  [ ! -e "$HOME/tmux_no_auto_restore" ] && ok "tm restore: removes continuum's halt file" || fail "tm restore left ~/tmux_no_auto_restore"
+  { tmux has-session -t =work 2>/dev/null && wait_for "! tmux has-session -t =0 2>/dev/null"; } \
+    && ok "tm restore: the starting session is removed" || fail "tm restore: session 0 left behind"
+  echo mine > "$HOME/tmux_no_auto_restore"
+  no_tmux; nolocale "$REPO/bin/tm" restore >/dev/null 2>&1
+  { wait_for "tmux has-session -t =work 2>/dev/null" && [ "$(cat "$HOME/tmux_no_auto_restore")" = mine ]; } \
+    && ok "tm restore: a halt file the user made stays" || fail "tm restore: user's halt file removed or restore failed"
+  rm -f "$HOME/tmux_no_auto_restore"
+  # systemd runs ExecStop also when the server dies by itself (crash, OOM, kill-server). Saving then wrote an
+  # empty file and moved "last" to it, so the next boot restored nothing. With no server it must not save.
+  good_last=$(readlink "$XDG_DATA_HOME/tmux/resurrect/last")
+  no_tmux
+  sleep 1  # saves are named by the second: a save now must not land on the name of the last one
+  nolocale sh -c "$(unit_cmd ExecStop)"
+  [ "$(readlink "$XDG_DATA_HOME/tmux/resurrect/last")" = "$good_last" ] && saved \
+    && [ -z "$(find "$XDG_DATA_HOME/tmux/resurrect" -maxdepth 1 -name 'tmux_resurrect_*.txt' -empty)" ] \
+    && ok "boot service stop with no server: no empty save, last kept" \
+    || fail "ExecStop with no server: last -> $(readlink "$XDG_DATA_HOME/tmux/resurrect/last") (was $good_last)"
+  tmux kill-server 2>/dev/null
+fi
+
+echo
+[ "$fails" = 0 ] && echo "all passed" || echo "$fails failed"
+# Not "exit $fails": 256 failures would wrap around to 0 (success).
+exit $(( fails > 0 ))

@@ -1,0 +1,143 @@
+//! Reads sessions straight from tmux and runs every action through the `tm` engine (bin/tm),
+//! so the rules live in one place: brasa-ui only shows them.
+
+use std::env;
+use std::process::Command;
+
+/// One tmux session, as the list shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Session {
+    pub name: String,
+    pub windows: u32,
+    pub attached: bool,
+    /// Active window's name.
+    pub window: String,
+    /// Active pane's folder, with $HOME shown as "~".
+    pub path: String,
+}
+
+/// Fields are tab-separated and the name comes last, so a name with a tab in it still survives.
+/// C.UTF-8 because without a UTF-8 locale tmux prints tabs as "_" (see tmux.service).
+const FORMAT: &str = "#{session_windows}\t#{session_attached}\t#{window_name}\t#{pane_current_path}\t#{session_name}";
+
+pub fn parse_sessions(out: &str, home: &str) -> Vec<Session> {
+    out.lines()
+        .filter_map(|line| {
+            let mut f = line.splitn(5, '\t');
+            let windows = f.next()?.parse().ok()?;
+            let attached = f.next()? != "0";
+            let window = f.next()?.to_string();
+            let path = tilde(f.next()?, home);
+            let name = f.next()?.to_string();
+            Some(Session {
+                name,
+                windows,
+                attached,
+                window,
+                path,
+            })
+        })
+        .collect()
+}
+
+fn tilde(path: &str, home: &str) -> String {
+    if home.is_empty() {
+        return path.to_string();
+    }
+    if path == home {
+        "~".to_string()
+    } else if let Some(rest) = path.strip_prefix(home).filter(|r| r.starts_with('/')) {
+        format!("~{rest}")
+    } else {
+        path.to_string()
+    }
+}
+
+fn tmux() -> Command {
+    let mut c = Command::new("tmux");
+    c.env("LC_ALL", "C.UTF-8");
+    c
+}
+
+/// Every session; none when no tmux server is running (or tmux is missing).
+pub fn list() -> Vec<Session> {
+    let home = env::var("HOME").unwrap_or_default();
+    match tmux().args(["list-sessions", "-F", FORMAT]).output() {
+        Ok(o) if o.status.success() => parse_sessions(&String::from_utf8_lossy(&o.stdout), &home),
+        _ => Vec::new(),
+    }
+}
+
+/// Text on screen in the session's active pane. "=NAME:" is an exact match, never a prefix.
+pub fn preview(name: &str) -> String {
+    match tmux()
+        .args(["capture-pane", "-p", "-t", &format!("={name}:")])
+        .output()
+    {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim_end().to_string(),
+        _ => String::new(),
+    }
+}
+
+/// The engine: BRASA_TM if set, else `tm` from PATH.
+pub fn engine() -> String {
+    env::var("BRASA_TM")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "tm".to_string())
+}
+
+/// Runs `tm ARGS` and returns the last line it printed, for the status bar.
+pub fn run_tm(args: &[String]) -> Result<String, String> {
+    let out = Command::new(engine())
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("could not run {}: {e}", engine()))?;
+    let text = |b: &[u8]| {
+        String::from_utf8_lossy(b)
+            .lines()
+            .rfind(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .to_string()
+    };
+    if out.status.success() {
+        Ok(text(&out.stdout))
+    } else {
+        let err = text(&out.stderr);
+        Err(if err.is_empty() {
+            text(&out.stdout)
+        } else {
+            err
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_tmux_output() {
+        let out = "3\t1\tclaude\t/home/u/projects/book\tbook\n\
+                   1\t0\tbash\t/home/u\ta b\n\
+                   2\t0\tvim\t/home/user2/x\twith\ttab\n";
+        let s = parse_sessions(out, "/home/u");
+        assert_eq!(s.len(), 3);
+        assert_eq!(s[0].name, "book");
+        assert!(s[0].attached);
+        assert_eq!(s[0].windows, 3);
+        assert_eq!(s[0].path, "~/projects/book");
+        assert_eq!(s[1].name, "a b");
+        assert_eq!(s[1].path, "~");
+        assert!(!s[1].attached);
+        // /home/user2 is not inside /home/u; the name keeps its tab.
+        assert_eq!(s[2].path, "/home/user2/x");
+        assert_eq!(s[2].name, "with\ttab");
+    }
+
+    #[test]
+    fn skips_broken_lines() {
+        assert!(parse_sessions("garbage\n\nx\t0\tw\t/p\tn\n", "/h").is_empty());
+    }
+}

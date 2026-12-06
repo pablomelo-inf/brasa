@@ -1,0 +1,5 @@
+*.bak
+/ui/target/
+/dist/
+# Local roadmap and private notes: never published.
+/MELHORIAS.md

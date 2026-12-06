@@ -1,0 +1,107 @@
+name: Release
+
+# A tag vX.Y.Z (equal to TM_VERSION in bin/tm and the version in ui/Cargo.toml) publishes a GitHub release
+# with the static brasa-ui for x86_64 and aarch64 and their SHA256SUMS. Then pin it in bin/tm, so
+# "tm ui-install" downloads exactly those files: make ui-pin VERSION=X.Y.Z, review, commit.
+# First the whole CI (tests, lint, audit with trivy) on the tagged commit: nothing is built or published unless it passes.
+# No third-party actions: only checkout (pinned) and the gh CLI that the runners ship.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    name: CI on the tagged commit
+    # "./" is the documented form for a reusable workflow of this repo. zizmor suggests the newer "$/" form,
+    # but GitHub documents that one for actions only so far; switch once it is documented for workflows.
+    uses: ./.github/workflows/ci.yml # zizmor: ignore[self-repository]
+    permissions:
+      contents: read
+
+  draft:
+    name: Check versions, draft the release
+    needs: ci
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write # create the draft release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The tag must match tm and brasa-ui
+        run: |
+          v=${GITHUB_REF_NAME#v}
+          tm=$(sed -n 's/^TM_VERSION=//p' bin/tm)
+          ui=$(sed -n 's/^version = "\(.*\)"$/\1/p' ui/Cargo.toml | head -1)
+          [ "$tm" = "$v" ] || { echo "::error::Tag $GITHUB_REF_NAME, but TM_VERSION=$tm in bin/tm"; exit 1; }
+          [ "$ui" = "$v" ] || { echo "::error::Tag $GITHUB_REF_NAME, but version $ui in ui/Cargo.toml"; exit 1; }
+          grep -qx "## $v" CHANGELOG.md || { echo "::error::No '## $v' section in CHANGELOG.md"; exit 1; }
+      - name: Draft release with this version's changelog
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          awk -v h="## ${GITHUB_REF_NAME#v}" '$0 == h { f = 1; next } /^## / { f = 0 } f' CHANGELOG.md > notes.md
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md
+
+  build:
+    # Each CPU on its own runner: native builds, no cross-compiler to trust.
+    name: Build brasa-ui (${{ matrix.arch }})
+    needs: draft
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    permissions:
+      contents: write # upload the binary to the draft release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Static brasa-ui (musl), same as "make ui-release"
+        run: make --no-print-directory ui-release
+      - name: It runs, and in a distro with no glibc at all
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          "./dist/brasa-ui-$ARCH-linux" --version
+          docker run --rm -v "$PWD/dist:/d:ro" alpine@sha256:00bf191114badd78fb4f7e6bf660e95a73979d7c7dffe2a36b4a089ccbc017c8 "/d/brasa-ui-$ARCH-linux" --version
+      - name: Upload to the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCH: ${{ matrix.arch }}
+        run: gh release upload "$GITHUB_REF_NAME" "dist/brasa-ui-$ARCH-linux"
+
+  publish:
+    name: SHA256SUMS and publish
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write # upload SHA256SUMS and publish the release
+    steps:
+      - name: SHA256SUMS, then publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          mkdir dl && cd dl
+          gh release download "$GITHUB_REF_NAME" --pattern 'brasa-ui-*'
+          sha256sum brasa-ui-* > SHA256SUMS
+          cat SHA256SUMS
+          gh release upload "$GITHUB_REF_NAME" SHA256SUMS
+          gh release edit "$GITHUB_REF_NAME" --draft=false

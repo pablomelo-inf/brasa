@@ -1,0 +1,16 @@
+[package]
+name = "brasa-ui"
+version = "2.2.0"
+edition = "2024"
+description = "Terminal interface to manage brasa (tmux) sessions"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+# Only what the interface uses: no calendar or extra widgets.
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "std", "layout-cache"] }
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
