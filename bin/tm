@@ -6,7 +6,7 @@
 # shellcheck disable=SC2015,SC2088 # SC2088: "~" appears only in messages shown to the user
 set -uo pipefail
 
-TM_VERSION=2.2.0
+TM_VERSION=2.2.1
 REPO=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)
 
 # Audited plugin commits (they run code on every tmux start). To update: review the upstream diff, then change them here.
@@ -16,9 +16,9 @@ CONTINUUM_SHA=0698e8f4b17d6454c71bf5212895ec055c578da0
 
 # brasa-ui (tm ui), the static binaries the release workflow publishes. Pinned like the plugins: a version and
 # each file's SHA256, so a download that changed is refused. Empty until a release is pinned: "make ui-pin VERSION=x.y.z".
-UI_VERSION=
-UI_SHA256_X86_64=
-UI_SHA256_AARCH64=
+UI_VERSION=2.2.0
+UI_SHA256_X86_64=d144defda0daa9309e6e9a14c8732c5b2b84fc13608cb1bd924fb2290eacc7a3
+UI_SHA256_AARCH64=09d01f14b9ea26ed39eb48a09c61f80ca81dea7026d764a172bba1737fa92b3c
 UI_BASE=https://github.com/pablomelo-inf/brasa/releases/download
 
 PLUGINS=$HOME/.tmux/plugins
