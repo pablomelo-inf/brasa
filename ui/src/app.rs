@@ -120,6 +120,8 @@ pub struct BrasaApp {
     step_tx: Sender<(usize, Result<String, String>)>,
     step_rx: Receiver<(usize, Result<String, String>)>,
     smoke_written: bool,
+    /// Frames drawn so far (only the first two count: see ui()).
+    frames: u8,
 }
 
 /// What the person did in the assistant this frame.
@@ -180,6 +182,7 @@ impl BrasaApp {
             step_tx,
             step_rx,
             smoke_written: false,
+            frames: 0,
         };
         app.refresh();
         app
@@ -392,6 +395,21 @@ impl BrasaApp {
 
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        // Opened from a terminal, GNOME puts a new window behind it and ignores a focus request it
+        // saw no click for. It does keep a window that was "always on top" for a frame raised.
+        match self.frames {
+            0 => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                    egui::WindowLevel::AlwaysOnTop,
+                ));
+            }
+            1 => ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                egui::WindowLevel::Normal,
+            )),
+            _ => {}
+        }
+        self.frames = self.frames.saturating_add(1);
         while let Ok(result) = self.done_rx.try_recv() {
             self.finish(result);
         }
@@ -1622,6 +1640,40 @@ mod tests {
         click(&mut h, "Not now");
         assert!(h.query_by_label("+ New").is_some());
         assert!(calls(&f).is_empty());
+    }
+
+    #[test]
+    fn the_window_asks_to_come_to_the_front_once() {
+        // Opened from a terminal, GNOME may put a new window behind the others.
+        let lang = lang_file("focus", Some("en"));
+        let mut app = BrasaApp::new(
+            fake(&["api"]),
+            Options {
+                lang_file: Some(lang),
+                locale: "en_US.UTF-8".into(),
+                home: "/home/u".into(),
+                background: false,
+                smoke_file: None,
+            },
+        );
+        let ctx = egui::Context::default();
+        let mut frame = || {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.ui(ui));
+            // No renderer here to take the fonts' textures.
+            out.textures_delta.clear();
+            out.viewport_output
+                .into_values()
+                .flat_map(|v| v.commands)
+                .collect::<Vec<_>>()
+        };
+        use egui::{ViewportCommand as C, WindowLevel as L};
+        // GNOME ignores a focus request it did not see a click for, but keeps a window raised over
+        // the others: above them for a frame, then back to normal, on top.
+        let first = frame();
+        assert!(first.contains(&C::Focus));
+        assert!(first.contains(&C::WindowLevel(L::AlwaysOnTop)));
+        assert!(frame().contains(&C::WindowLevel(L::Normal)));
+        assert!(frame().is_empty());
     }
 
     #[test]
