@@ -492,6 +492,10 @@ if [ "${RUN_NETWORK:-0}" = 1 ]; then
   unit_cmd() { tm _unit | sed -n "s/^$1=//p" | sed "s|%h|$HOME|g; s/\$\$/\$/g"; }
   nolocale() { env -u LANG -u LC_ALL -u LC_CTYPE PATH="$WORK/fakebin:$PATH" "$@"; }
   saved() { grep -qP "^pane\twork\t" "$XDG_DATA_HOME/tmux/resurrect/last" 2>/dev/null; }
+  # resurrect names a save by the second. A second save in the same second gets the same name, is
+  # compared with itself, found "unchanged" and removed, leaving "last" pointing to nothing. A loaded
+  # runner made that happen between the steps below, so each save here starts on a new second.
+  stop_save() { sleep 1; nolocale sh -c "$(unit_cmd ExecStop)"; }
   # continuum skips the restore when any other tmux process is around (it counts them),
   # so a server that is still exiting would make a restore test flaky: wait for it to be gone.
   no_tmux() { tmux kill-server 2>/dev/null; wait_for "! pgrep -u $(id -u) '^tmux' >/dev/null"; }
@@ -499,7 +503,7 @@ if [ "${RUN_NETWORK:-0}" = 1 ]; then
   nolocale sh -c "$(unit_cmd ExecStart)"
   tmux rename-session -t =0 work && tmux send-keys -t =work: "cd '$WORK' && claude" Enter
   wait_for "grep -qx 'args:' '$WORK/claude.log' 2>/dev/null" || fail "fake claude did not start"
-  nolocale sh -c "$(unit_cmd ExecStop)"
+  stop_save
   saved && ok "boot service save (ExecStop) works without a locale" || fail "ExecStop wrote an empty save"
   tmux kill-server 2>/dev/null
   # The boot service start: a bare server, continuum restores the save into it.
@@ -512,11 +516,14 @@ if [ "${RUN_NETWORK:-0}" = 1 ]; then
   # With the ID file claude keeps per process, the save has "--resume ID" and that is what comes back.
   id_b=bbbbbbbb-1111-2222-3333-444444444444
   echo "$id_b" > "$WORK/claude-id"
+  # Wait on this claude's own log line (written after its session file), not on the sessions folder:
+  # files left there by earlier tests made that wait pass before this claude had started.
+  rm -rf "$HOME/.claude/sessions"; : > "$WORK/claude.log"
   tmux respawn-pane -k -t =work: -c "$WORK"
   tmux send-keys -t =work: "PATH='$WORK/fakebin':\$PATH claude" Enter
-  wait_for "[ -n \"\$(ls '$HOME/.claude/sessions' 2>/dev/null)\" ]" || fail "fake claude wrote no session file"
+  wait_for "grep -qx 'args:' '$WORK/claude.log'" || fail "fake claude (--resume) did not start"
   rm -f "$WORK/claude-id"
-  nolocale sh -c "$(unit_cmd ExecStop)"
+  stop_save
   grep -qP "^pane\twork\t.*\t:claude --resume $id_b$" "$XDG_DATA_HOME/tmux/resurrect/last" \
     && ok "save (resurrect + hook): claude saved as --resume ID" || fail "save: $(grep -P '^pane' "$XDG_DATA_HOME/tmux/resurrect/last")"
   no_tmux
@@ -533,7 +540,7 @@ if [ "${RUN_NETWORK:-0}" = 1 ]; then
   tmux send-keys -t =work: "PATH='$WORK/fakebin':\$PATH claude" Enter
   wait_for "grep -qx 'args:' '$WORK/claude.log'" || fail "fake claude (empty title) did not start"
   : > "$WORK/claude.log"
-  nolocale sh -c "$(unit_cmd ExecStop)"
+  stop_save
   no_tmux
   nolocale sh -c "$(unit_cmd ExecStart)"
   wait_for "[ \"\$(tmux display -p -t =work: '#{pane_current_path}' 2>/dev/null)\" = '$WORK/notitle' ]" \
@@ -543,7 +550,7 @@ if [ "${RUN_NETWORK:-0}" = 1 ]; then
     || fail "empty title: claude not relaunched: $(tr '\n' '|' < "$WORK/claude.log")"
   wait_for "! tmux has-session -t =0 2>/dev/null"
   rm -f "$XDG_DATA_HOME/tmux/resurrect/last"
-  nolocale "$REPO/bin/tm" save >/dev/null 2>&1; saved && ok "tm save works without a locale" || fail "tm save wrote an empty save"
+  sleep 1; nolocale "$REPO/bin/tm" save >/dev/null 2>&1; saved && ok "tm save works without a locale" || fail "tm save wrote an empty save"
   no_tmux; nolocale "$REPO/bin/tm" restore >/dev/null 2>&1
   wait_for "tmux has-session -t =work 2>/dev/null" && ok "tm restore: brings back a killed session" || fail "tm restore failed"
   # tm restore keeps continuum out with its halt file (both restoring at once killed the server): gone after.
@@ -559,8 +566,7 @@ if [ "${RUN_NETWORK:-0}" = 1 ]; then
   # empty file and moved "last" to it, so the next boot restored nothing. With no server it must not save.
   good_last=$(readlink "$XDG_DATA_HOME/tmux/resurrect/last")
   no_tmux
-  sleep 1  # saves are named by the second: a save now must not land on the name of the last one
-  nolocale sh -c "$(unit_cmd ExecStop)"
+  stop_save
   [ "$(readlink "$XDG_DATA_HOME/tmux/resurrect/last")" = "$good_last" ] && saved \
     && [ -z "$(find "$XDG_DATA_HOME/tmux/resurrect" -maxdepth 1 -name 'tmux_resurrect_*.txt' -empty)" ] \
     && ok "boot service stop with no server: no empty save, last kept" \
