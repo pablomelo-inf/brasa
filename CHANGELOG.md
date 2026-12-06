@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.2.1
+
+- `tm ui-install` (and so `tm setup`) now downloads brasa-ui from the v2.2.0 release: its version and SHA256 for x86_64 and aarch64 are pinned in `bin/tm`.
+- Tests: two races in the save/restore tests fixed (a wait that passed too early, two saves in the same second).
+
 ## 2.2.0
 
 - License: Apache 2.0 (was MIT), with a `NOTICE` file. Versions up to 2.1 stay available under MIT.
