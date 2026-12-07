@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- The release also ships a `.deb` for amd64 and arm64 (`make deb`, tested by `make deb-test`). It holds everything: `brasa` and `tm` in `/usr/bin`, the config, the completions, the menu entry, man pages, and the three plugins on their pinned commits, so `tm setup` downloads nothing. It depends on `tmux (>= 3.2)` and `git`; `tm update` points to APT. CI builds it and installs it in clean Ubuntu 22.04 and 24.04 containers (setup, plugins from the package, a save, removal), and it passes `lintian --pedantic`.
+- The release also ships a `.deb` for amd64 and arm64 (`make deb`, tested by `make deb-test`). It holds everything: `brasa` and `tm` in `/usr/bin`, the config, the completions, the menu entry, man pages, and the three plugins on their pinned commits, so `tm setup` downloads nothing. It depends only on `tmux (>= 3.2)` (git is recommended, for TPM's own use): the plugins come as plain folders with a `.brasa-commit` file, so `tm plugins` copies them, checks them and never runs git. `tm update` points to APT. CI builds it and installs it in clean Ubuntu 22.04 and 24.04 containers (setup, plugins from the package, a save, removal), and it passes `lintian --pedantic`.
 
 - brasa has a menu bar (File, Edit, Session, View, Help) with the same actions as the buttons and keys, their keys shown beside them, plus Copy and Paste for the terminal and an About box. The logo of the icon (a prompt and an ember) now sits in the header and in the assistant, in place of a plain dot.
 - `ui/try-assistant.sh` opens the window as on a machine not set up yet, in a throwaway HOME and tmux server, to see the setup assistant without touching your own.

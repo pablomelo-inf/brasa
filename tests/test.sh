@@ -302,8 +302,10 @@ rm -f "$ui_dest"
 tmux kill-server 2>/dev/null
 
 # --- package mode: tm run from a .deb (/usr/share/brasa), nothing from the network ----------------
-# A copy of the repo with the marker the package carries and the three plugins as local git repos (fakes
-# at their own commits). Its own HOME and tmux server; GIT_ALLOW_PROTOCOL=file makes any network clone fail.
+# A copy of the repo with the marker the package carries and the three plugins as the package has them:
+# plain folders (fakes) with a .brasa-commit file naming the commit they are. git is only used here to make
+# those commits; in tm's own runs it is replaced by a stub that logs any call and fails: package mode must
+# need neither git nor the network. Its own HOME and tmux server.
 if command -v git >/dev/null; then
   g() { git -c user.name=t -c user.email=t@t -c init.defaultBranch=main "$@"; }
   pkg="$WORK/pkg-share"; ph="$WORK/pkg-home"
@@ -313,7 +315,9 @@ if command -v git >/dev/null; then
   : > "$pkg/package-mode"
   for n in tpm tmux-resurrect tmux-continuum; do
     mkdir -p "$pkg/plugins/$n/bin"
-    printf '#!/bin/sh\nexit 0\n' | tee "$pkg/plugins/$n/$n" "$pkg/plugins/$n/bin/install_plugins" > "$pkg/plugins/$n/tpm"
+    printf '#!/bin/sh\nexit 0\n' | tee "$pkg/plugins/$n/$n" > "$pkg/plugins/$n/tpm"
+    # TPM's installer only counts a folder as installed when "git remote" works in it: it would try to clone.
+    printf '#!/bin/sh\necho called >> "%s/tpm-install.log"\nexit 1\n' "$WORK" > "$pkg/plugins/$n/bin/install_plugins"
     chmod +x "$pkg/plugins/$n/$n" "$pkg/plugins/$n/bin/install_plugins" "$pkg/plugins/$n/tpm"
     q g -C "$pkg/plugins/$n" init; q g -C "$pkg/plugins/$n" add -A; q g -C "$pkg/plugins/$n" commit -m "$n"
   done
@@ -323,8 +327,13 @@ if command -v git >/dev/null; then
   sha_of_plugin() { git -C "$pkg/plugins/$1" rev-parse HEAD; }
   sed -i -e "s/^TPM_SHA=.*/TPM_SHA=$(sha_of_plugin tpm)/" -e "s/^RESURRECT_SHA=.*/RESURRECT_SHA=$(sha_of_plugin tmux-resurrect)/" \
     -e "s/^CONTINUUM_SHA=.*/CONTINUUM_SHA=$(sha_of_plugin tmux-continuum)/" "$pkg/bin/tm"
+  for n in tpm tmux-resurrect tmux-continuum; do
+    sha_of_plugin "$n" > "$pkg/plugins/$n/.brasa-commit"; rm -rf "$pkg/plugins/$n/.git"
+  done
+  mkdir -p "$WORK/nogit"
+  printf '#!/bin/sh\necho "$*" >> "%s/nogit.log"\nexit 1\n' "$WORK" > "$WORK/nogit/git"; chmod +x "$WORK/nogit/git"
   pk() { env HOME="$ph" XDG_DATA_HOME="$ph/.local/share" XDG_CONFIG_HOME="$ph/.config" TMUX_TMPDIR="$WORK/pkg-tmux" \
-    GIT_ALLOW_PROTOCOL=file PATH="$WORK/bin:$PATH" "$pkg/bin/tm" "$@"; }
+    PATH="$WORK/nogit:$WORK/bin:$PATH" "$pkg/bin/tm" "$@"; }
   mkdir -p "$WORK/pkg-tmux"
 
   out=$(pk update 2>&1) && fail "package: update should refuse" \
@@ -338,20 +347,25 @@ if command -v git >/dev/null; then
     || fail "package: conf link ($(readlink "$ph/.tmux.conf"))"
   for n in tpm:TPM tmux-resurrect:RESURRECT tmux-continuum:CONTINUUM; do
     want=$(sed -n "s/^${n#*:}_SHA=//p" "$pkg/bin/tm")
-    [ -d "$ph/.tmux/plugins/${n%%:*}/.git" ] && [ "$(git -C "$ph/.tmux/plugins/${n%%:*}" rev-parse HEAD)" = "$want" ] \
+    [ "$(cat "$ph/.tmux/plugins/${n%%:*}/.brasa-commit" 2>/dev/null)" = "$want" ] && [ -x "$ph/.tmux/plugins/${n%%:*}/tpm" ] \
       && ok "package: ${n%%:*} copied from the package at its pinned commit" || fail "package: ${n%%:*} not at $want"
   done
   [ "$(stat -c %a "$ph/.local/share/tmux/resurrect")" = 700 ] && ok "package: saves folder is 700" || fail "package: saves folder mode"
-  # After an APT upgrade the pinned commits change: a copy at an older, unrelated commit is replaced by the
-  # package's (it has no remote to fetch from, and git refuses to read a repo that root owns).
-  rm -rf "$ph/.tmux/plugins/tmux-resurrect"; q g -C "$ph/.tmux/plugins" init tmux-resurrect
-  q g -C "$ph/.tmux/plugins/tmux-resurrect" commit --allow-empty -m stale
-  q pk plugins && [ "$(git -C "$ph/.tmux/plugins/tmux-resurrect" rev-parse HEAD)" = "$(sed -n 's/^RESURRECT_SHA=//p' "$pkg/bin/tm")" ] \
-    && ok "package: a stale plugin copy is replaced by the package's" || fail "package: stale plugin copy kept"
+  # After an APT upgrade the pinned commits change: a copy on an older commit is replaced by the package's, and
+  # so is a folder from an earlier clone install (a git repo, with no marker).
+  want=$(sed -n 's/^RESURRECT_SHA=//p' "$pkg/bin/tm"); res="$ph/.tmux/plugins/tmux-resurrect"
+  echo 0000000000000000000000000000000000000000 > "$res/.brasa-commit"
+  q pk plugins && [ "$(cat "$res/.brasa-commit")" = "$want" ] \
+    && ok "package: a copy on an older commit is replaced by the package's" || fail "package: stale plugin copy kept"
+  rm -rf "$res"; q g -C "$ph/.tmux/plugins" init tmux-resurrect; q g -C "$res" commit --allow-empty -m earlier-clone
+  q pk plugins && [ "$(cat "$res/.brasa-commit")" = "$want" ] && [ ! -e "$res/.git" ] \
+    && ok "package: a folder from an earlier clone install is replaced too" || fail "package: earlier clone kept"
   out=$(pk doctor 2>&1)
   { echo "$out" | grep -q "ok    plugins on the pinned commits" && ! echo "$out" | grep -q "FAIL  tm is not installed in ~/.local/bin" \
     && echo "$out" | grep -q "ok    tm from the package"; } \
     && ok "package: doctor is happy without ~/.local/bin/tm" || fail "package: doctor ($out)"
+  [ ! -e "$WORK/tpm-install.log" ] && ok "package: TPM's installer is not run (the plugins are already in place)" || fail "package: TPM's installer ran"
+  [ ! -e "$WORK/nogit.log" ] && ok "package: git was never run" || fail "package: git was run: $(cat "$WORK/nogit.log")"
   echo y | q pk uninstall
   [ ! -e "$ph/.tmux.conf" ] && [ -d "$ph/.tmux/plugins/tpm" ] && ok "package: uninstall removes the conf link, keeps the plugins" || fail "package: uninstall"
   env TMUX_TMPDIR="$WORK/pkg-tmux" tmux kill-server 2>/dev/null

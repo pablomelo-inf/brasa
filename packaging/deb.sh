@@ -7,7 +7,8 @@
 #   /usr/bin/tm                         a link to /usr/share/brasa/bin/tm
 #   /usr/share/brasa/                   tm, tmux.conf, tmux.service, the completions, the icon, a
 #                                       "package-mode" file (tm then updates through APT) and the
-#                                       three plugins as git repos on the commits pinned in bin/tm
+#                                       three plugins on the commits pinned in bin/tm: plain folders,
+#                                       each with a .brasa-commit file, so git is not needed
 #   menu entry, icons, shell completions, copyright and changelog in the usual places
 # The plugins are fetched here, at build time, by their pinned commit and checked against it.
 set -euo pipefail
@@ -47,7 +48,8 @@ install -D -m 644 "$REPO/packaging/brasa.desktop" "$stage/usr/share/applications
 install -D -m 644 "$REPO/ui/icons/brasa.svg" "$stage/usr/share/icons/hicolor/scalable/apps/brasa.svg"
 install -D -m 644 "$REPO/ui/icons/256x256.png" "$stage/usr/share/icons/hicolor/256x256/apps/brasa.png"
 
-# Plugins: each at the commit bin/tm pins, from GitHub, with its history cut to that one commit and no remote.
+# Plugins: each at the commit bin/tm pins, from GitHub (git is needed here, to build, not to install). Only the
+# files are kept, with the commit in .brasa-commit: tm reads it to know which commit the folder is.
 for p in tpm:TPM tmux-resurrect:RESURRECT tmux-continuum:CONTINUUM; do
   name=${p%%:*}
   sha=$(sed -n "s/^${p#*:}_SHA=//p" "$REPO/bin/tm")
@@ -57,9 +59,8 @@ for p in tpm:TPM tmux-resurrect:RESURRECT tmux-continuum:CONTINUUM; do
   git -C "$dir" fetch -q --depth 1 "https://github.com/tmux-plugins/$name" "$sha"
   git -C "$dir" -c advice.detachedHead=false checkout -q FETCH_HEAD
   [ "$(git -C "$dir" rev-parse HEAD)" = "$sha" ] || { echo "$name is not at $sha." >&2; exit 1; }
-  # A repo with a detached HEAD that tm clones from: give it a branch, so the clone checks out the commit.
-  git -C "$dir" checkout -q -B main
-  git -C "$dir" reflog expire --expire=now --all && git -C "$dir" gc -q --prune=now
+  printf '%s\n' "$sha" > "$dir/.brasa-commit"
+  rm -rf "$dir/.git"
 done
 
 install -d "$stage/usr/share/doc/brasa"
@@ -159,8 +160,8 @@ Version: $version
 Architecture: $deb_arch
 Maintainer: $maintainer
 Installed-Size: $(du -sk --exclude=DEBIAN "$stage" | cut -f1)
-Depends: libc6 (>= 2.35), tmux (>= 3.2), git
-Recommends: libgl1, libegl1, libx11-6, libxcursor1, libxrandr2, libxi6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0
+Depends: libc6 (>= 2.35), tmux (>= 3.2)
+Recommends: git, libgl1, libegl1, libx11-6, libxcursor1, libxrandr2, libxi6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0
 Section: utils
 Priority: optional
 Homepage: https://github.com/pablomelo-inf/brasa

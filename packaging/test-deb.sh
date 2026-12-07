@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Installs the .deb in clean Ubuntu containers (as apt does for a user) and goes through what a person
-# does: tm from /usr/bin, the setup, the plugins from the package with git's network protocols off,
+# does: tm from /usr/bin, the setup, the plugins from the package with no git (not even installed),
 # a saved session, update refused, removal. "make deb-test" (after "make deb").
 # UBUNTU=24.04 tests one version. The images are the ones tests/Dockerfile pins.
 set -euo pipefail
@@ -23,8 +23,10 @@ export DEBIAN_FRONTEND=noninteractive
 # Docker images tell dpkg to skip docs and man pages (a desktop installs them): undo it.
 rm -f /etc/dpkg/dpkg.cfg.d/excludes
 apt-get update -qq >/dev/null 2>&1
-apt-get install -y -qq /pkg/brasa.deb >/tmp/apt.log 2>&1 && ok "apt installs the package" || { fail "apt install: $(tail -5 /tmp/apt.log)"; exit 1; }
-command -v tmux >/dev/null && command -v git >/dev/null && ok "its dependencies came with it (tmux, git)" || fail "tmux or git missing"
+# Without the recommended packages: what the package needs, and nothing else (git among them).
+apt-get install -y -qq --no-install-recommends /pkg/brasa.deb >/tmp/apt.log 2>&1 && ok "apt installs the package" || { fail "apt install: $(tail -5 /tmp/apt.log)"; exit 1; }
+command -v tmux >/dev/null && ok "tmux came with it" || fail "tmux missing"
+command -v git >/dev/null && fail "git is installed: the package should not need it" || ok "git is not installed, and none of what follows needs it"
 
 [ "$(readlink -f /usr/bin/tm)" = /usr/share/brasa/bin/tm ] && ok "/usr/bin/tm is the packaged tm" || fail "tm link: $(readlink -f /usr/bin/tm)"
 [ -f /usr/share/brasa/package-mode ] && ok "package-mode marker is there" || fail "no package-mode marker"
@@ -46,18 +48,19 @@ printf '#!/bin/sh\nexit 0\n' | tee /home/tester/stub/systemctl > /home/tester/st
 chmod +x /home/tester/stub/*; chown -R tester /home/tester
 as_user tm _configured && fail "tm _configured says yes before setup" || ok "before setup, tm _configured says no (the window shows its assistant)"
 as_user tm update 2>&1 | grep -qi apt && ok "tm update points to APT" || fail "tm update message"
-as_user tm setup >/tmp/setup.log 2>&1 && ok "tm setup runs with git's network off" || fail "tm setup: $(tail -8 /tmp/setup.log)"
+as_user tm setup >/tmp/setup.log 2>&1 && ok "tm setup runs with no git and no network" || fail "tm setup: $(tail -8 /tmp/setup.log)"
 as_user tm _configured && ok "after setup, tm _configured says yes" || fail "tm _configured after setup"
 for p in "tpm TPM" "tmux-resurrect RESURRECT" "tmux-continuum CONTINUUM"; do
   read -r dir var <<<"$p"
   want=$(sed -n "s/^${var}_SHA=//p" /usr/share/brasa/bin/tm)
-  [ "$(as_user git -C "/home/tester/.tmux/plugins/$dir" rev-parse HEAD 2>/dev/null)" = "$want" ] && ok "$dir is at its pinned commit" || fail "$dir not at $want"
+  [ "$(cat "/home/tester/.tmux/plugins/$dir/.brasa-commit" 2>/dev/null)" = "$want" ] && ok "$dir is at its pinned commit" || fail "$dir not at $want"
 done
 as_user tm doctor >/tmp/doctor.log 2>&1 && ok "tm doctor is happy" || fail "tm doctor: $(cat /tmp/doctor.log)"
 
 # A real tmux with the package's config: the plugins load and a save is written.
 as_user tmux new-session -d -s packaged && ok "tmux starts with the packaged config and plugins" || fail "tmux did not start"
 sleep 1
+as_user tmux list-keys | grep -q 'resurrect/scripts/save.sh' && ok "tmux loaded the plugins from the package (resurrect's keys are bound)" || fail "the plugins were not loaded by tmux"
 as_user tm save >/dev/null 2>&1; sleep 1
 [ -e /home/tester/.local/share/tmux/resurrect/last ] && ok "tm save writes a save (resurrect from the package)" || fail "no save written"
 as_user tmux kill-server 2>/dev/null
