@@ -5,7 +5,9 @@ use crate::config;
 use crate::engine::{Action, Engine};
 use crate::i18n::{Lang, Texts, fill};
 use crate::logic::{self, Age};
+use crate::terminal::{Search, Terminal};
 use crate::tmux::Session;
+use crate::wizard::{Assistant, Page, Progress};
 use eframe::egui::{self, Color32, Key, RichText};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -30,6 +32,7 @@ pub mod color {
     pub const MUTED: Color32 = Color32::from_rgb(0x9a, 0x9b, 0xa3);
     pub const LIVE: Color32 = Color32::from_rgb(0x7e, 0xc9, 0x8f);
     pub const DANGER: Color32 = Color32::from_rgb(0xe5, 0x53, 0x4b);
+    pub const IDLE: Color32 = Color32::from_rgb(0x55, 0x58, 0x62);
     pub const MATCH: Color32 = Color32::from_rgb(0x6b, 0x45, 0x1c);
 }
 
@@ -66,6 +69,7 @@ enum Dialog {
     New { name: String, dir: String },
     Rename { old: String, to: String },
     Kill(String),
+    About,
 }
 
 /// What the person did in the dialog this frame.
@@ -102,24 +106,50 @@ pub struct BrasaApp {
     focus_search: bool,
     /// The session list folded away (the icon in the bar on the left opens it again, as in VS Code).
     list_hidden: bool,
+    /// The terminal on the right: one tmux client that follows the selection. Its widget's id (to
+    /// know when it has the keyboard) and when it was last opened (a session that will not attach
+    /// is not retried every frame).
+    terminal: Option<Terminal>,
+    terminal_id: Option<egui::Id>,
+    attached_at: Option<Instant>,
     refreshed: Instant,
     previewed: Instant,
     done_tx: Sender<Result<String, String>>,
     done_rx: Receiver<Result<String, String>>,
+    /// The setup assistant, open on a machine not set up yet; its steps report back on step_tx.
+    assistant: Option<Assistant>,
+    step_tx: Sender<(usize, Result<String, String>)>,
+    step_rx: Receiver<(usize, Result<String, String>)>,
     smoke_written: bool,
+    /// Frames drawn so far (only the first two count: see ui()).
+    frames: u8,
+}
+
+/// What the person did in the assistant this frame.
+enum Wiz {
+    Stay,
+    Next,
+    Back,
+    Apply,
+    Retry,
+    Close,
 }
 
 impl BrasaApp {
     pub fn new(engine: Arc<dyn Engine>, opts: Options) -> Self {
         let saved = opts.lang_file.as_deref().and_then(config::read_language);
         let lang = Lang::pick(saved.as_deref(), &opts.locale);
-        // Asked until the person picks one of ours (a code saved by something else does not count).
+        let assistant = (!engine.configured()).then(Assistant::default);
+        // Asked until the person picks one of ours (a code saved by something else does not count),
+        // unless the assistant is open: its first page asks it.
         let dialog = saved
             .as_deref()
             .and_then(Lang::from_code)
             .is_none()
-            .then_some(Dialog::Language(lang));
+            .then_some(Dialog::Language(lang))
+            .filter(|_| assistant.is_none());
         let (done_tx, done_rx) = channel();
+        let (step_tx, step_rx) = channel();
         let now = Instant::now();
         let mut app = BrasaApp {
             engine,
@@ -142,11 +172,18 @@ impl BrasaApp {
             scroll_to_hit: false,
             focus_search: false,
             list_hidden: false,
+            terminal: None,
+            terminal_id: None,
+            attached_at: None,
             refreshed: now,
             previewed: now,
             done_tx,
             done_rx,
+            assistant,
+            step_tx,
+            step_rx,
             smoke_written: false,
+            frames: 0,
         };
         app.refresh();
         app
@@ -167,13 +204,61 @@ impl BrasaApp {
 
     fn refresh(&mut self) {
         self.sessions = self.engine.sessions();
+        // The window's own tmux client does not make a session "in use".
+        if let Some(t) = self.terminal.as_ref().filter(|t| !t.exited())
+            && let Some(s) = self.sessions.iter_mut().find(|s| s.name == t.session())
+        {
+            s.clients = s.clients.saturating_sub(1);
+        }
         self.last_save = self.engine.last_save();
         self.selected = logic::keep_selection(&self.shown(), self.selected.as_deref());
         self.refreshed = Instant::now();
         self.load_preview();
     }
 
+    /// The terminal, while it shows the selected session.
+    fn live(&mut self) -> Option<&mut Terminal> {
+        let selected = self.selected.as_deref();
+        self.terminal
+            .as_mut()
+            .filter(|t| !t.exited() && Some(t.session()) == selected)
+    }
+
+    /// Keeps the terminal on the selected session: the same client moves (switch-client), and a new
+    /// one opens when there is none or tmux attach ended (the session was killed or detached).
+    fn follow_selection(&mut self, ctx: &egui::Context) {
+        let Some(name) = self.selected.clone() else {
+            self.terminal = None;
+            return;
+        };
+        if let Some(t) = self.terminal.as_mut().filter(|t| !t.exited()) {
+            if t.session() != name {
+                let _ = t.search(&Search::Stop);
+                self.search.clear();
+                if t.switch(&name).is_err() {
+                    self.terminal = None;
+                }
+            }
+            return;
+        }
+        if self
+            .attached_at
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+        {
+            return;
+        }
+        self.attached_at = Some(Instant::now());
+        self.terminal = self.engine.terminal(&name, ctx);
+        if self.terminal.is_some() {
+            self.refresh();
+        }
+    }
+
     fn load_preview(&mut self) {
+        // The terminal shows the session itself; the text copy is only for when there is none.
+        if self.live().is_some() {
+            return;
+        }
         self.preview = match &self.selected {
             Some(name) => self.engine.preview(name),
             None => String::new(),
@@ -215,22 +300,32 @@ impl BrasaApp {
             Err(e) => return self.say(e, true),
         };
         if self.opts.background {
-            let (engine, tx, ctx) = (self.engine.clone(), self.done_tx.clone(), ctx.clone());
-            std::thread::spawn(move || {
-                let _ = tx.send(engine.run(&args));
-                ctx.request_repaint();
-            });
+            self.in_background(args, self.done_tx.clone(), |r| r, ctx);
         } else {
             let result = self.engine.run(&args);
             self.finish(result);
         }
     }
 
+    /// `tm ARGS` on a thread; its result, through WRAP, is sent on TX and the window repainted.
+    fn in_background<T: Send + 'static>(
+        &self,
+        args: Vec<String>,
+        tx: Sender<T>,
+        wrap: impl FnOnce(Result<String, String>) -> T + Send + 'static,
+        ctx: &egui::Context,
+    ) {
+        let (engine, ctx) = (self.engine.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(wrap(engine.run(&args)));
+            ctx.request_repaint();
+        });
+    }
+
     fn finish(&mut self, result: Result<String, String>) {
         match result {
             Ok(out) => self.say(out, false),
-            Err(e) if e.starts_with("could not run") => self.say(self.t().no_tm.to_string(), true),
-            Err(e) => self.say(e, true),
+            Err(e) => self.say(explain(self.t(), &e), true),
         }
         self.refresh();
     }
@@ -292,7 +387,7 @@ impl BrasaApp {
     }
 
     fn detach(&mut self, ctx: &egui::Context) {
-        if self.current().is_some_and(|s| s.attached) {
+        if self.current().is_some_and(|s| s.attached()) {
             self.on_current(Action::Detach, ctx);
         }
     }
@@ -301,8 +396,28 @@ impl BrasaApp {
 
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        // Opened from a terminal, GNOME puts a new window behind it and ignores a focus request it
+        // saw no click for. It does keep a window that was "always on top" for a frame raised.
+        match self.frames {
+            0 => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                    egui::WindowLevel::AlwaysOnTop,
+                ));
+            }
+            1 => ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                egui::WindowLevel::Normal,
+            )),
+            _ => {}
+        }
+        self.frames = self.frames.saturating_add(1);
         while let Ok(result) = self.done_rx.try_recv() {
             self.finish(result);
+        }
+        if self.assistant.is_some() {
+            self.assistant_frame(ui, &ctx);
+            self.smoke(&ctx);
+            return;
         }
         if self.opts.background {
             if self.refreshed.elapsed() >= REFRESH {
@@ -313,7 +428,9 @@ impl BrasaApp {
             ctx.request_repaint_after(PREVIEW);
         }
         self.keys(&ctx);
+        self.follow_selection(&ctx);
 
+        egui::Panel::top("menus").show(ui, |ui| self.menu_bar(ui, &ctx));
         egui::Panel::top("top").show(ui, |ui| self.top_bar(ui, &ctx));
         egui::Panel::bottom("status").show(ui, |ui| self.status_line(ui));
         egui::Panel::left("bar")
@@ -350,12 +467,88 @@ impl BrasaApp {
         self.smoke(&ctx);
     }
 
+    // --- the setup assistant ------------------------------------------------------------------
+
+    fn assistant_frame(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let Some(mut a) = self.assistant.take() else {
+            return;
+        };
+        while let Ok((i, result)) = self.step_rx.try_recv() {
+            a.progress.record(i, result.map(|_| ()));
+            a.running = false;
+        }
+        self.advance(&mut a, ctx);
+        let mut lang = self.lang;
+        let mut act = Wiz::Stay;
+        egui::CentralPanel::default().show(ui, |ui| {
+            let width = 540f32.min(ui.available_width());
+            ui.add_space(48.0);
+            ui.horizontal(|ui| {
+                ui.add_space((ui.available_width() - width) / 2.0);
+                ui.vertical(|ui| {
+                    ui.set_width(width);
+                    act = assistant_page(ui, &mut a, &mut lang);
+                });
+            });
+        });
+        // On the first page the texts follow the language being picked.
+        self.lang = lang;
+        match act {
+            Wiz::Stay => {}
+            Wiz::Next => {
+                self.choose_language(lang);
+                a.page = Page::Choose;
+            }
+            Wiz::Back => a.page = Page::Welcome,
+            Wiz::Apply => {
+                a.progress = Progress::new(a.choices.plan());
+                a.page = Page::Run;
+                self.advance(&mut a, ctx);
+            }
+            Wiz::Retry => {
+                a.progress.retry();
+                self.advance(&mut a, ctx);
+            }
+            Wiz::Close => {
+                if a.page == Page::Welcome {
+                    self.choose_language(lang);
+                }
+                self.refresh();
+                return;
+            }
+        }
+        self.assistant = Some(a);
+    }
+
+    /// Runs the assistant's next step: one at a time on a thread in the real window (tm plugins
+    /// downloads), all at once in tests. The first failure stops it until "Try again".
+    fn advance(&self, a: &mut Assistant, ctx: &egui::Context) {
+        if a.page != Page::Run || a.running {
+            return;
+        }
+        if self.opts.background {
+            if let Some((i, step)) = a.progress.next() {
+                a.running = true;
+                self.in_background(step.args(), self.step_tx.clone(), move |r| (i, r), ctx);
+            }
+        } else {
+            while let Some((i, step)) = a.progress.next() {
+                a.progress
+                    .record(i, self.engine.run(&step.args()).map(|_| ()));
+            }
+        }
+    }
+
     fn keys(&mut self, ctx: &egui::Context) {
         if self.dialog.is_some() {
             return;
         }
-        // Ctrl+B folds the list as in editors, even while typing in a field.
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::B)) {
+        // Ctrl+B folds the list as in editors, even while typing in a field; in the terminal it is
+        // tmux's own prefix, so it goes there.
+        let in_terminal = self
+            .terminal_id
+            .is_some_and(|id| ctx.memory(|m| m.has_focus(id)));
+        if !in_terminal && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::B)) {
             self.list_hidden = !self.list_hidden;
         }
         if ctx.egui_wants_keyboard_input() {
@@ -397,13 +590,82 @@ impl BrasaApp {
         }
     }
 
+    /// File, Edit, Session, View, Help: every item is something a button or a key already does.
+    fn menu_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let t = self.t();
+        let (has_session, in_use) = (
+            self.current().is_some(),
+            self.current().is_some_and(|s| s.attached()),
+        );
+        let selection = self.live().is_some_and(|t| t.selection_text().is_some());
+        let terminal = self.live().is_some();
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button(t.menu_file, |ui| {
+                if item(ui, t.m_new, "N", true).clicked() {
+                    self.ask_new();
+                }
+                if item(ui, t.m_save, "S", true).clicked() {
+                    self.run(Action::Save, ctx);
+                }
+                ui.separator();
+                if item(ui, t.quit, "", true).clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+            ui.menu_button(t.menu_edit, |ui| {
+                if item(ui, t.copy, "Ctrl+Shift+C", selection).clicked()
+                    && let Some(text) = self.live().and_then(|t| t.selection_text())
+                {
+                    ctx.copy_text(text);
+                }
+                if item(ui, t.paste, "Ctrl+Shift+V", terminal).clicked() {
+                    // The terminal takes the pasted text only while it has the keyboard.
+                    if let Some(id) = self.terminal_id {
+                        ctx.memory_mut(|m| m.request_focus(id));
+                    }
+                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                }
+                ui.separator();
+                if item(ui, t.find_screen, "F", true).clicked() {
+                    self.focus_search = true;
+                }
+            });
+            ui.menu_button(t.menu_session, |ui| {
+                if item(ui, t.m_open, "Enter", has_session).clicked() {
+                    self.on_current(Action::Open, ctx);
+                }
+                if item(ui, t.m_rename, "R", has_session).clicked() {
+                    self.ask_rename();
+                }
+                if item(ui, t.m_detach, "D", in_use).clicked() {
+                    self.detach(ctx);
+                }
+                ui.separator();
+                if item(ui, t.m_kill, "Del", has_session).clicked() {
+                    self.ask_kill();
+                }
+            });
+            ui.menu_button(t.menu_view, |ui| {
+                // Shown as selected while the list is open, like a checked item.
+                let list =
+                    egui::Button::selectable(!self.list_hidden, t.m_list).shortcut_text("Ctrl+B");
+                if ui.add(list).clicked() {
+                    self.list_hidden = !self.list_hidden;
+                }
+            });
+            ui.menu_button(t.menu_help, |ui| {
+                if item(ui, t.about, "", true).clicked() {
+                    self.open_dialog(Dialog::About);
+                }
+            });
+        });
+    }
+
     fn top_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let t = self.t();
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            // The ember dot of the logo, drawn: the built-in fonts have no "●".
-            let (dot, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-            ui.painter().circle_filled(dot.center(), 6.0, color::EMBER);
+            logo(ui, 34.0, t.logo);
             ui.label(RichText::new("brasa").strong().size(18.0));
             ui.add_space(12.0);
             let c = logic::counts(&self.sessions);
@@ -506,7 +768,7 @@ impl BrasaApp {
         ui.horizontal_wrapped(|ui| {
             ui.vertical(|ui| {
                 ui.heading(RichText::new(&s.name).strong());
-                let state = if s.attached { t.in_use } else { t.free };
+                let state = if s.attached() { t.in_use } else { t.free };
                 let windows = t.count(s.windows as usize, t.windows_one, t.windows_many);
                 let info = format!(
                     "{} · {windows} · {} · {state}",
@@ -523,7 +785,7 @@ impl BrasaApp {
                     self.ask_kill();
                 }
                 if ui
-                    .add_enabled(s.attached, egui::Button::new(t.detach))
+                    .add_enabled(s.attached(), egui::Button::new(t.detach))
                     .clicked()
                 {
                     self.detach(ctx);
@@ -540,8 +802,22 @@ impl BrasaApp {
             });
         });
         ui.add_space(8.0);
+        if self.live().is_some() {
+            self.search_bar(ui, None);
+            let label = self.t().terminal;
+            let mut id = None;
+            if let Some(term) = self.live() {
+                egui::Frame::new()
+                    .fill(color::SCREEN)
+                    .corner_radius(6.0)
+                    .inner_margin(8.0)
+                    .show(ui, |ui| id = Some(term.show(ui, label).id));
+            }
+            self.terminal_id = id;
+            return;
+        }
         let hits = logic::find(&self.preview, &self.search);
-        self.search_bar(ui, hits.len());
+        self.search_bar(ui, Some(hits.len()));
         if self.hit >= hits.len() {
             self.hit = 0;
         }
@@ -558,19 +834,37 @@ impl BrasaApp {
             });
     }
 
-    /// The search field above the screen, with how many matches it has. Enter goes to the next
-    /// match, Shift+Enter to the previous one.
-    fn search_bar(&mut self, ui: &mut egui::Ui, count: usize) {
+    /// The search field above the screen. Enter goes to the next match, Shift+Enter to the previous
+    /// one. In the terminal tmux searches the whole history (COUNT none); in the text copy, the
+    /// matches are counted here.
+    fn search_bar(&mut self, ui: &mut egui::Ui, count: Option<usize>) {
         let t = self.t();
         ui.horizontal(|ui| {
             let focus = std::mem::take(&mut self.focus_search);
             let r = field(ui, t.search, &mut self.search, focus, 260.0);
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            let back = ui.input(|i| i.modifiers.shift);
+            let Some(count) = count else {
+                let how = if r.changed() {
+                    Some(Search::Find(self.search.clone()))
+                } else if enter && !self.search.is_empty() {
+                    r.request_focus();
+                    Some(if back { Search::Previous } else { Search::Next })
+                } else {
+                    None
+                };
+                if let Some(how) = how
+                    && let Some(Err(e)) = self.live().map(|term| term.search(&how))
+                {
+                    self.say(e, true);
+                }
+                return;
+            };
             if r.changed() {
                 self.hit = 0;
                 self.scroll_to_hit = true;
             }
-            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && count > 0 {
-                let back = ui.input(|i| i.modifiers.shift);
+            if enter && count > 0 {
                 self.hit = logic::cycle(self.hit, count, if back { -1 } else { 1 });
                 self.scroll_to_hit = true;
                 r.request_focus();
@@ -675,6 +969,19 @@ impl BrasaApp {
                         });
                     }
                 }
+                Dialog::About => {
+                    ui.horizontal(|ui| {
+                        logo(ui, 48.0, t.logo);
+                        ui.vertical(|ui| {
+                            ui.heading(format!("brasa {}", env!("CARGO_PKG_VERSION")));
+                            ui.label(RichText::new(t.about_text).color(color::MUTED));
+                        });
+                    });
+                    ui.add_space(8.0);
+                    if primary(ui, t.ok).clicked() || enter {
+                        return Outcome::Close;
+                    }
+                }
                 Dialog::Kill(name) => {
                     ui.heading(fill(t.kill_title, &name));
                     ui.label(RichText::new(t.kill_text).color(color::MUTED));
@@ -709,18 +1016,29 @@ impl BrasaApp {
 
     /// Test hook (BRASA_SMOKE_FILE): after the first frame, write the names drawn and close.
     fn smoke(&mut self, ctx: &egui::Context) {
-        if self.smoke_written {
+        if self.smoke_written || self.opts.smoke_file.is_none() {
             return;
         }
-        let Some(path) = &self.opts.smoke_file else {
-            return;
-        };
-        let names: String = self
+        let mut drawn: String = self
             .shown()
             .iter()
             .map(|s| format!("{}\n", s.name))
             .collect();
-        if let Err(e) = std::fs::write(path, names) {
+        // With a terminal, also what it shows, once it shows something (up to 10 s).
+        if self.terminal.is_some() {
+            let waited = self
+                .attached_at
+                .is_some_and(|at| at.elapsed() > Duration::from_secs(10));
+            let screen = self.live().map(|t| t.text()).unwrap_or_default();
+            if screen.trim().is_empty() && !waited {
+                return;
+            }
+            drawn.push_str(&format!("--- terminal\n{screen}\n"));
+        }
+        let Some(path) = &self.opts.smoke_file else {
+            return;
+        };
+        if let Err(e) = std::fs::write(path, drawn) {
             eprintln!("brasa: {}: {e}", path.display());
         }
         self.smoke_written = true;
@@ -732,6 +1050,175 @@ impl eframe::App for BrasaApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         BrasaApp::ui(self, ui);
     }
+}
+
+/// An error from tm, in words for the person: "could not run tm" means it is not installed.
+fn explain(t: &Texts, e: &str) -> String {
+    if e.starts_with("could not run") {
+        t.no_tm.to_string()
+    } else {
+        e.to_string()
+    }
+}
+
+/// A round mark: the ember dot of the logo, the state of a step. Drawn: the built-in fonts have no "●".
+fn dot(ui: &mut egui::Ui, color: Color32, radius: f32) {
+    let side = radius * 2.0 + 2.0;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
+    ui.painter().circle_filled(rect.center(), radius, color);
+}
+
+/// The mark of the icon (ui/icons/brasa.svg): a prompt and an ember on a dark tile. Drawn, so it
+/// stays sharp at any size and needs no image decoder. NAME is what screen readers say.
+fn logo(ui: &mut egui::Ui, size: f32, name: &str) {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, name));
+    let (p, k) = (ui.painter(), size / 64.0);
+    let at = |x: f32, y: f32| rect.min + egui::vec2(x * k, y * k);
+    p.rect_filled(rect, 14.0 * k, Color32::from_rgb(0x1a, 0x1b, 0x1f));
+    // A thin edge, or the tile disappears into the dark window around it.
+    p.rect_stroke(
+        rect,
+        14.0 * k,
+        egui::Stroke::new(1.0, color::MUTED.gamma_multiply(0.5)),
+        egui::StrokeKind::Inside,
+    );
+    let ink = Color32::from_rgb(0xf2, 0xf1, 0xec);
+    let chevron = [at(16.0, 22.0), at(28.0, 32.0), at(16.0, 42.0)];
+    p.add(egui::Shape::line(
+        chevron.to_vec(),
+        egui::Stroke::new(5.0 * k, ink),
+    ));
+    // Round ends and corner, as in the SVG.
+    for point in chevron {
+        p.circle_filled(point, 2.5 * k, ink);
+    }
+    p.circle_filled(at(41.0, 41.0), 10.0 * k, color::EMBER.gamma_multiply(0.22));
+    p.rect_filled(
+        egui::Rect::from_min_size(at(33.0, 38.0), egui::vec2(16.0 * k, 6.0 * k)),
+        3.0 * k,
+        color::EMBER,
+    );
+    p.circle_filled(at(46.0, 28.0), 2.0 * k, color::SPARK);
+}
+
+/// A menu item with its key shown at the right; off (greyed) when it does not apply.
+fn item(ui: &mut egui::Ui, text: &str, key: &str, enabled: bool) -> egui::Response {
+    let button = egui::Button::new(text).shortcut_text(key);
+    ui.add_enabled(enabled, button)
+}
+
+fn muted(text: &str) -> RichText {
+    RichText::new(text).color(color::MUTED)
+}
+
+/// One page of the setup assistant. LANG is the language being picked (first page).
+fn assistant_page(ui: &mut egui::Ui, a: &mut Assistant, lang: &mut Lang) -> Wiz {
+    let t = lang.texts();
+    let mut act = Wiz::Stay;
+    ui.horizontal(|ui| {
+        logo(ui, 40.0, t.logo);
+        ui.label(RichText::new("brasa").strong().size(24.0));
+    });
+    ui.add_space(20.0);
+    match a.page {
+        Page::Welcome => {
+            ui.heading(RichText::new(t.wiz_welcome).strong());
+            ui.add_space(4.0);
+            ui.label(muted(t.wiz_welcome_text));
+            ui.add_space(16.0);
+            ui.label(RichText::new(t.language).strong());
+            for l in Lang::ALL {
+                ui.radio_value(lang, l, l.texts().name);
+            }
+            ui.add_space(20.0);
+            ui.horizontal(|ui| {
+                if primary(ui, t.next).clicked() {
+                    act = Wiz::Next;
+                }
+                if ui.button(t.not_now).clicked() {
+                    act = Wiz::Close;
+                }
+            });
+        }
+        Page::Choose => {
+            ui.heading(RichText::new(t.wiz_choose).strong());
+            ui.add_space(12.0);
+            let c = &mut a.choices;
+            option(
+                ui,
+                &mut c.settings,
+                t.wiz_settings,
+                t.wiz_settings_text,
+                true,
+            );
+            option(ui, &mut c.command, t.wiz_command, t.wiz_command_text, true);
+            // Off (and shown off) without the settings: it needs their plugins.
+            let mut boot = c.boot && c.settings;
+            option(ui, &mut boot, t.wiz_boot, t.wiz_boot_text, c.settings);
+            if c.settings {
+                c.boot = boot;
+            }
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if primary(ui, t.apply).clicked() {
+                    act = Wiz::Apply;
+                }
+                if ui.button(t.back).clicked() {
+                    act = Wiz::Back;
+                }
+            });
+        }
+        Page::Run => {
+            let p = &a.progress;
+            let title = if p.done() { t.wiz_done } else { t.wiz_running };
+            ui.heading(RichText::new(title).strong());
+            ui.add_space(12.0);
+            let running = p.next().map(|(i, _)| i).filter(|_| a.running);
+            for (i, step) in p.steps().iter().enumerate() {
+                let state = match p.result(i) {
+                    Some(Ok(())) => color::LIVE,
+                    Some(Err(_)) => color::DANGER,
+                    None if running == Some(i) => color::SPARK,
+                    None => color::IDLE,
+                };
+                ui.horizontal(|ui| {
+                    dot(ui, state, 5.0);
+                    ui.label(step.label(t));
+                });
+            }
+            ui.add_space(12.0);
+            if let Some((_, e)) = p.failure() {
+                ui.label(RichText::new(explain(t, e)).color(color::DANGER));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if primary(ui, t.retry).clicked() {
+                        act = Wiz::Retry;
+                    }
+                    if ui.button(t.not_now).clicked() {
+                        act = Wiz::Close;
+                    }
+                });
+            } else if p.done() {
+                ui.label(muted(t.wiz_done_text));
+                ui.add_space(12.0);
+                if primary(ui, t.open_brasa).clicked() {
+                    act = Wiz::Close;
+                }
+            }
+        }
+    }
+    act
+}
+
+/// A checkbox with a line under it saying what it does.
+fn option(ui: &mut egui::Ui, value: &mut bool, label: &str, text: &str, enabled: bool) {
+    ui.add_enabled(
+        enabled,
+        egui::Checkbox::new(value, RichText::new(label).strong()),
+    );
+    ui.indent(label, |ui| ui.label(muted(text).small()));
+    ui.add_space(8.0);
 }
 
 /// OK (true) runs the action; Cancel (false) closes the dialog.
@@ -828,12 +1315,12 @@ fn session_row(ui: &mut egui::Ui, s: &Session, selected: bool) -> egui::Response
     } else if resp.hovered() {
         p.rect_filled(rect, 6.0, color::RAISED);
     }
-    let dot = if s.attached {
+    let state = if s.attached() {
         color::LIVE
     } else {
-        Color32::from_rgb(0x55, 0x58, 0x62)
+        color::IDLE
     };
-    p.circle_filled(egui::pos2(rect.left() + 16.0, rect.center().y), 4.5, dot);
+    p.circle_filled(egui::pos2(rect.left() + 16.0, rect.center().y), 4.5, state);
     let x = rect.left() + 30.0;
     let name = egui::FontId::proportional(14.0);
     let small = egui::FontId::proportional(12.0);
@@ -878,6 +1365,9 @@ mod tests {
         sessions: Vec<Session>,
         calls: Mutex<Vec<Vec<String>>>,
         reply: Mutex<Result<String, String>>,
+        configured: bool,
+        /// A tm command that fails, with its error.
+        fail_on: Mutex<Option<(&'static str, &'static str)>>,
     }
 
     impl Engine for Fake {
@@ -890,8 +1380,19 @@ mod tests {
         fn last_save(&self) -> Option<u64> {
             None
         }
+        fn configured(&self) -> bool {
+            self.configured
+        }
+        fn terminal(&self, _: &str, _: &egui::Context) -> Option<Terminal> {
+            None
+        }
         fn run(&self, args: &[String]) -> Result<String, String> {
             self.calls.lock().unwrap().push(args.to_vec());
+            if let Some((command, error)) = *self.fail_on.lock().unwrap()
+                && args.first().map(String::as_str) == Some(command)
+            {
+                return Err(error.into());
+            }
             self.reply.lock().unwrap().clone()
         }
     }
@@ -900,7 +1401,7 @@ mod tests {
         Session {
             name: name.into(),
             windows: 1,
-            attached,
+            clients: attached as u32,
             window: "bash".into(),
             path: format!("~/{name}"),
         }
@@ -915,7 +1416,21 @@ mod tests {
                 .collect(),
             calls: Mutex::new(Vec::new()),
             reply: Mutex::new(Ok("done".into())),
+            configured: true,
+            fail_on: Mutex::new(None),
         })
+    }
+
+    /// A machine where setup has not run yet (brasa installed from a package, say).
+    fn unconfigured(names: &[&str]) -> Arc<Fake> {
+        let mut f = Arc::try_unwrap(fake(names)).ok().unwrap();
+        f.configured = false;
+        Arc::new(f)
+    }
+
+    fn click(h: &mut Harness<'static, BrasaApp>, label: &str) {
+        h.get_by_label(label).click();
+        h.run();
     }
 
     /// A throwaway folder per test, with the language file in it (holding SAVED, if given).
@@ -1175,6 +1690,223 @@ mod tests {
         h.key_press_modifiers(Modifiers::COMMAND, Key::B);
         h.run();
         assert!(h.query_by_label("book").is_some());
+    }
+
+    /// Opens the menu TITLE and clicks ITEM in it (an item's name ends with its key).
+    fn menu(h: &mut Harness<'static, BrasaApp>, title: &str, item: &str) {
+        click(h, title);
+        h.get_by_label_contains(item).click();
+        h.run();
+    }
+
+    #[test]
+    fn the_menu_bar_has_the_usual_menus() {
+        let h = english("menus", fake(&["api"]));
+        for title in ["File", "Edit", "Session", "View", "Help"] {
+            assert!(h.query_by_label(title).is_some(), "{title}");
+        }
+    }
+
+    #[test]
+    fn the_menus_in_portuguese() {
+        let h = window(fake(&["api"]), lang_file("menus-pt", Some("pt")), None);
+        for title in ["Arquivo", "Editar", "Sessão", "Exibir", "Ajuda"] {
+            assert!(h.query_by_label(title).is_some(), "{title}");
+        }
+    }
+
+    #[test]
+    fn the_file_menu_makes_and_saves_sessions() {
+        let f = fake(&["api"]);
+        let mut h = english("file-menu", f.clone());
+        menu(&mut h, "File", "New session…");
+        assert!(h.query_by_label("Name").is_some());
+        h.get_by_label("Cancel").click();
+        h.run();
+        menu(&mut h, "File", "Save all sessions");
+        assert_eq!(calls(&f), [["save"]]);
+    }
+
+    #[test]
+    fn the_session_menu_acts_on_the_selected_session() {
+        let f = fake(&["api", "book"]);
+        let mut h = english("session-menu", f.clone());
+        menu(&mut h, "Session", "Open in a terminal window");
+        menu(&mut h, "Session", "Rename session…");
+        assert!(h.query_by_label("Rename \"api\"").is_some());
+        h.get_by_label("Cancel").click();
+        h.run();
+        menu(&mut h, "Session", "Kill session…");
+        assert!(h.query_by_label("Kill \"api\"?").is_some());
+        h.get_by_label("Cancel").click();
+        h.run();
+        menu(&mut h, "Session", "Detach clients");
+        // Asking is not doing: only the open and the detach ran.
+        assert_eq!(
+            calls(&f),
+            [vec!["open", "--", "api"], vec!["detach", "api"]]
+        );
+    }
+
+    #[test]
+    fn the_view_menu_folds_the_list_and_finds_on_the_screen() {
+        let mut h = english("view-menu", fake(&["api", "book"]));
+        menu(&mut h, "View", "Session list");
+        assert!(h.query_by_label("book").is_none());
+        menu(&mut h, "View", "Session list");
+        assert!(h.query_by_label("book").is_some());
+        menu(&mut h, "Edit", "Find on screen");
+        h.event(egui::Event::Text("api".into()));
+        h.run();
+        assert!(h.query_by_label("1 match").is_some());
+    }
+
+    #[test]
+    fn help_tells_what_brasa_is_and_its_version() {
+        let mut h = english("about", fake(&["api"]));
+        menu(&mut h, "Help", "About brasa");
+        assert!(
+            h.query_by_label(concat!("brasa ", env!("CARGO_PKG_VERSION")))
+                .is_some()
+        );
+        h.get_by_label("OK").click();
+        h.run();
+        assert!(
+            h.query_by_label(concat!("brasa ", env!("CARGO_PKG_VERSION")))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn quit_closes_the_window() {
+        let mut h = english("quit", fake(&["api"]));
+        click(&mut h, "File");
+        h.get_by_label_contains("Quit").click();
+        h.step();
+        let closing = h
+            .output()
+            .viewport_output
+            .values()
+            .any(|v| v.commands.contains(&egui::ViewportCommand::Close));
+        assert!(closing);
+    }
+
+    #[test]
+    fn the_logo_is_the_icon_not_a_dot() {
+        let h = english("logo", fake(&["api"]));
+        assert!(h.query_by_label("brasa logo").is_some());
+        let h = window(unconfigured(&["api"]), lang_file("logo-wiz", None), None);
+        assert!(h.query_by_label("brasa logo").is_some());
+    }
+
+    #[test]
+    fn the_assistant_greets_a_machine_not_set_up() {
+        let h = window(unconfigured(&["api"]), lang_file("wiz-greet", None), None);
+        assert!(h.query_by_label("Welcome to brasa").is_some());
+        // The language is picked on its first page, not in a dialog of its own.
+        assert!(h.query_by_label("Choose the language").is_none());
+    }
+
+    #[test]
+    fn no_assistant_once_set_up() {
+        let h = english("wiz-none", fake(&["api"]));
+        assert!(h.query_by_label("Welcome to brasa").is_none());
+    }
+
+    #[test]
+    fn the_assistant_runs_the_chosen_steps_through_tm() {
+        let f = unconfigured(&["api"]);
+        let mut h = english("wiz-run", f.clone());
+        click(&mut h, "Next");
+        click(&mut h, "The tm command in the terminal");
+        click(&mut h, "Set up");
+        assert_eq!(calls(&f), [["conf"], ["plugins"], ["boot"]]);
+        assert!(h.query_by_label("All set").is_some());
+        click(&mut h, "Open brasa");
+        assert!(h.query_by_label("+ New").is_some());
+        assert!(h.query_by_label("All set").is_none());
+    }
+
+    #[test]
+    fn coming_back_at_boot_needs_the_tmux_settings() {
+        let f = unconfigured(&["api"]);
+        let mut h = english("wiz-boot", f.clone());
+        click(&mut h, "Next");
+        click(&mut h, "tmux settings from brasa");
+        click(&mut h, "Set up");
+        assert_eq!(calls(&f), [["link"]]);
+    }
+
+    #[test]
+    fn a_failed_step_shows_why_and_runs_again() {
+        let f = unconfigured(&["api"]);
+        *f.fail_on.lock().unwrap() = Some(("plugins", "Could not clone TPM."));
+        let mut h = english("wiz-fail", f.clone());
+        click(&mut h, "Next");
+        click(&mut h, "Set up");
+        assert_eq!(calls(&f), [["conf"], ["plugins"]]);
+        assert!(h.query_by_label("Could not clone TPM.").is_some());
+        assert!(h.query_by_label("All set").is_none());
+        *f.fail_on.lock().unwrap() = None;
+        click(&mut h, "Try again");
+        assert_eq!(
+            calls(&f),
+            [["conf"], ["plugins"], ["plugins"], ["link"], ["boot"]]
+        );
+        assert!(h.query_by_label("All set").is_some());
+    }
+
+    #[test]
+    fn the_language_picked_in_the_assistant_is_kept() {
+        let file = lang_file("wiz-lang", None);
+        let mut h = window(unconfigured(&["api"]), file.clone(), None);
+        click(&mut h, "Português");
+        click(&mut h, "Próximo");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "pt\n");
+        assert!(h.query_by_label("O que configurar").is_some());
+    }
+
+    #[test]
+    fn not_now_goes_to_the_sessions_without_running_anything() {
+        let f = unconfigured(&["api"]);
+        let mut h = english("wiz-skip", f.clone());
+        click(&mut h, "Not now");
+        assert!(h.query_by_label("+ New").is_some());
+        assert!(calls(&f).is_empty());
+    }
+
+    #[test]
+    fn the_window_asks_to_come_to_the_front_once() {
+        // Opened from a terminal, GNOME may put a new window behind the others.
+        let lang = lang_file("focus", Some("en"));
+        let mut app = BrasaApp::new(
+            fake(&["api"]),
+            Options {
+                lang_file: Some(lang),
+                locale: "en_US.UTF-8".into(),
+                home: "/home/u".into(),
+                background: false,
+                smoke_file: None,
+            },
+        );
+        let ctx = egui::Context::default();
+        let mut frame = || {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.ui(ui));
+            // No renderer here to take the fonts' textures.
+            out.textures_delta.clear();
+            out.viewport_output
+                .into_values()
+                .flat_map(|v| v.commands)
+                .collect::<Vec<_>>()
+        };
+        use egui::{ViewportCommand as C, WindowLevel as L};
+        // GNOME ignores a focus request it did not see a click for, but keeps a window raised over
+        // the others: above them for a frame, then back to normal, on top.
+        let first = frame();
+        assert!(first.contains(&C::Focus));
+        assert!(first.contains(&C::WindowLevel(L::AlwaysOnTop)));
+        assert!(frame().contains(&C::WindowLevel(L::Normal)));
+        assert!(frame().is_empty());
     }
 
     #[test]

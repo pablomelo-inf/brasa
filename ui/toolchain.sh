@@ -14,5 +14,7 @@ mkdir -p "$CACHE"
 tty=()
 [ -t 0 ] && [ -t 1 ] && tty=(-it)
 # Own uid: files written to ui/target and Cargo.lock stay the user's, not root's.
-exec docker run --rm "${tty[@]}" -u "$(id -u):$(id -g)" -e HOME=/tmp -e CARGO_HOME=/cargo \
+# The calling UID has no /etc/passwd entry in the image: USER and SHELL stand in for it (the terminal
+# tests open a PTY, which looks them up).
+exec docker run --rm "${tty[@]}" -u "$(id -u):$(id -g)" -e HOME=/tmp -e CARGO_HOME=/cargo -e USER=brasa -e SHELL=/bin/sh \
   -v "$REPO:/repo" -v "$CACHE:/cargo" -w /repo/ui "$IMAGE" "$@"

@@ -11,7 +11,8 @@ use std::time::UNIX_EPOCH;
 pub struct Session {
     pub name: String,
     pub windows: u32,
-    pub attached: bool,
+    /// Terminals attached to it (the brasa window's own included, until it takes itself out).
+    pub clients: u32,
     /// Active window's name.
     pub window: String,
     /// Active pane's folder, with $HOME shown as "~".
@@ -27,19 +28,26 @@ pub fn parse_sessions(out: &str, home: &str) -> Vec<Session> {
         .filter_map(|line| {
             let mut f = line.splitn(5, '\t');
             let windows = f.next()?.parse().ok()?;
-            let attached = f.next()? != "0";
+            let clients = f.next()?.parse().ok()?;
             let window = f.next()?.to_string();
             let path = tilde(f.next()?, home);
             let name = f.next()?.to_string();
             Some(Session {
                 name,
                 windows,
-                attached,
+                clients,
                 window,
                 path,
             })
         })
         .collect()
+}
+
+impl Session {
+    /// In use: some terminal shows it.
+    pub fn attached(&self) -> bool {
+        self.clients > 0
+    }
 }
 
 fn tilde(path: &str, home: &str) -> String {
@@ -140,18 +148,20 @@ mod tests {
 
     #[test]
     fn parses_tmux_output() {
-        let out = "3\t1\tclaude\t/home/u/projects/book\tbook\n\
+        let out = "3\t2\tclaude\t/home/u/projects/book\tbook\n\
                    1\t0\tbash\t/home/u\ta b\n\
                    2\t0\tvim\t/home/user2/x\twith\ttab\n";
         let s = parse_sessions(out, "/home/u");
         assert_eq!(s.len(), 3);
         assert_eq!(s[0].name, "book");
-        assert!(s[0].attached);
+        // Two terminals attached: counted, so the window can leave its own out.
+        assert_eq!(s[0].clients, 2);
+        assert!(s[0].attached());
         assert_eq!(s[0].windows, 3);
         assert_eq!(s[0].path, "~/projects/book");
         assert_eq!(s[1].name, "a b");
         assert_eq!(s[1].path, "~");
-        assert!(!s[1].attached);
+        assert!(!s[1].attached());
         // /home/user2 is not inside /home/u; the name keeps its tab.
         assert_eq!(s[2].path, "/home/user2/x");
         assert_eq!(s[2].name, "with\ttab");

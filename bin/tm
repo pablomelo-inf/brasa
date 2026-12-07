@@ -8,6 +8,10 @@ set -uo pipefail
 
 TM_VERSION=3.0.1
 REPO=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)
+# Run from a package (.deb): the file is in the package. It carries brasa, the completions and the plugins
+# (plain folders in plugins/, each with a .brasa-commit file naming the audited commit below it is), so
+# nothing is downloaded, git is not needed and updates come from APT.
+PACKAGED=0; [ -f "$REPO/package-mode" ] && PACKAGED=1
 
 # Audited plugin commits (they run code on every tmux start). To update: review the upstream diff, then change them here.
 TPM_SHA=e261deb1b47614eed3400089ce7197dc68acc4eb
@@ -213,6 +217,7 @@ EOF
 }
 
 cmd_ui_install() {
+  if [ $PACKAGED = 1 ]; then echo "brasa comes with the package: nothing to download."; return 0; fi
   local how="Build it instead (needs docker): make -C \"$REPO\" ui"
   [ -n "$UI_VERSION" ] || die "This tm has no prebuilt brasa pinned yet. $how"
   local arch sha
@@ -404,6 +409,7 @@ link_file() { # SOURCE DEST: a link to the repo; an unrelated file is left alone
 }
 
 cmd_link() {
+  if [ $PACKAGED = 1 ]; then echo "tm and its completions come with the package: nothing to link."; return 0; fi
   link_file "$REPO/bin/tm" "$BIN/tm" || exit 1
   echo "Installed: ~/.local/bin/tm -> $REPO/bin/tm"
   link_file "$REPO/completions/tm.bash" "$COMP_BASH" && echo "bash completion installed (needs the bash-completion package)."
@@ -425,19 +431,45 @@ cmd_link() {
 
 # A plugin is moved to its pinned commit, fetching first if that commit is not there yet (after an update).
 pin() { # DIR SHA
+  [ $PACKAGED = 1 ] && return 0 # a copy from the package is already on its commit (get_plugin)
   git -C "$1" checkout -q "$2" 2>/dev/null || { git -C "$1" fetch -q origin && git -C "$1" checkout -q "$2"; }
+}
+
+# The commit a plugin's folder is on: a git clone says it; a copy from the package carries it in a file.
+plugin_commit() { # DIR
+  if [ $PACKAGED = 1 ]; then cat "$1/.brasa-commit" 2>/dev/null
+  else git -C "$1" rev-parse HEAD 2>/dev/null; fi
+}
+
+# A plugin's folder: cloned from GitHub if missing. Packaged, it is a copy of the package's own, replaced
+# whenever it is not on the pinned commit: an APT upgrade that changed the pins leaves the old copy behind
+# (and so does a folder from an earlier clone install, which has no marker).
+get_plugin() { # NAME GITHUB_OWNER SHA
+  if [ $PACKAGED = 1 ]; then
+    [ "$(plugin_commit "$PLUGINS/$1")" = "$3" ] && return 0
+    rm -rf -- "${PLUGINS:?}/$1" && mkdir -p "$PLUGINS" \
+      && cp -R --preserve=mode,timestamps "$REPO/plugins/$1" "$PLUGINS/$1"
+  else
+    [ -d "$PLUGINS/$1" ] || git clone -q "https://github.com/$2/$1" "$PLUGINS/$1"
+  fi
 }
 
 cmd_plugins() {
   need_tmux
-  [ -d "$PLUGINS/tpm" ] || git clone -q https://github.com/tmux-plugins/tpm "$PLUGINS/tpm" || die "Could not clone TPM."
+  get_plugin tpm tmux-plugins "$TPM_SHA" || die "Could not clone TPM."
   # TPM runs on the next step, so pin it first: nothing from GitHub HEAD gets executed.
   pin "$PLUGINS/tpm" "$TPM_SHA" || die "Could not pin TPM to $TPM_SHA."
+  # Packaged: the other two come from the package too (TPM, finding them there, downloads nothing).
+  if [ $PACKAGED = 1 ]; then
+    get_plugin tmux-resurrect tmux-plugins "$RESURRECT_SHA" && get_plugin tmux-continuum tmux-plugins "$CONTINUUM_SHA" || die "Could not copy the plugins from the package."
+  fi
   # TPM reads the plugin path from the tmux server: make sure one is running and reload the config.
   local started=0 rc
   tmux has-session 2>/dev/null || { tmux new-session -d -s _tpm && started=1; }
   tmux source-file "$HOME/.tmux.conf"
-  "$PLUGINS/tpm/bin/install_plugins"; rc=$?
+  # Packaged, they are already in place: TPM's installer would not count them as installed (it asks git, and
+  # the copies are plain folders) and would try to download them.
+  if [ $PACKAGED = 1 ]; then rc=0; else "$PLUGINS/tpm/bin/install_plugins"; rc=$?; fi
   [ $started = 1 ] && tmux kill-session -t =_tpm
   [ $rc = 0 ] || die "TPM failed to install the plugins."
   # Plugins stay on the commits pinned above, not on whatever is at GitHub HEAD.
@@ -449,9 +481,9 @@ cmd_plugins() {
 }
 
 plugins_pinned() {
-  [ "$(git -C "$PLUGINS/tpm" rev-parse HEAD 2>/dev/null)" = "$TPM_SHA" ] \
-    && [ "$(git -C "$RESURRECT" rev-parse HEAD 2>/dev/null)" = "$RESURRECT_SHA" ] \
-    && [ "$(git -C "$PLUGINS/tmux-continuum" rev-parse HEAD 2>/dev/null)" = "$CONTINUUM_SHA" ]
+  [ "$(plugin_commit "$PLUGINS/tpm")" = "$TPM_SHA" ] \
+    && [ "$(plugin_commit "$RESURRECT")" = "$RESURRECT_SHA" ] \
+    && [ "$(plugin_commit "$PLUGINS/tmux-continuum")" = "$CONTINUUM_SHA" ]
 }
 
 cmd_boot() {
@@ -482,6 +514,7 @@ cmd_setup() {
 }
 
 cmd_update() {
+  [ $PACKAGED = 1 ] && die "tm was installed from a package: update it with  sudo apt update && sudo apt upgrade"
   git -C "$REPO" pull --ff-only || die "git pull failed (local changes?). Nothing else was changed."
   # Run the new version of this script for the rest.
   exec "$REPO/bin/tm" _after-update
@@ -514,10 +547,13 @@ cmd_doctor() {
   else err "tmux not installed: tm install"; fi
   if links_to "$HOME/.tmux.conf" "$REPO/tmux.conf"; then good "~/.tmux.conf -> repo"; else err "~/.tmux.conf does not point to the repo: tm conf"; fi
   [ -e "$HOME/.tmux.local.conf" ] && good "local overrides: ~/.tmux.local.conf"
-  if links_to "$BIN/tm" "$REPO/bin/tm"; then good "~/.local/bin/tm -> repo"; else err "tm is not installed in ~/.local/bin: tm link"; fi
+  if [ $PACKAGED = 1 ]; then good "tm from the package"
+  elif links_to "$BIN/tm" "$REPO/bin/tm"; then good "~/.local/bin/tm -> repo"; else err "tm is not installed in ~/.local/bin: tm link"; fi
   case ":$PATH:" in *":$BIN:"*) good "~/.local/bin is in PATH" ;; *) warn "~/.local/bin is not in PATH (next login, or add it to your shell rc)" ;; esac
   grep -q "$OLD_ALIAS" "$HOME/.bashrc" 2>/dev/null && err "old make-based alias still in ~/.bashrc: tm link"
-  links_to "$COMP_BASH" "$REPO/completions/tm.bash" && good "bash completion" || warn "bash completion not installed: tm link"
+  if [ $PACKAGED = 0 ]; then
+    links_to "$COMP_BASH" "$REPO/completions/tm.bash" && good "bash completion" || warn "bash completion not installed: tm link"
+  fi
   if [ -d "$PLUGINS/tpm" ]; then
     plugins_pinned && good "plugins on the pinned commits" || err "plugins not on the pinned commits: tm plugins"
   else err "plugins not installed: tm plugins"; fi
@@ -706,6 +742,8 @@ case $CMD in
   _commands) list_commands "$@" ;;
   _sessions) sessions ;;
   _unit) render_unit ;;
+  # For the brasa window: exit 0 once setup linked tmux.conf (else it opens its setup assistant).
+  _configured) links_to "$HOME/.tmux.conf" "$REPO/tmux.conf" ;;
   _after-update) after_update ;;
   _save-hook) save_hook "$@" ;;
   *) die "Unknown command: $CMD. See: tm help" ;;

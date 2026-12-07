@@ -8,7 +8,7 @@ SHELLCHECK=koalaman/shellcheck@sha256:bb596a0d169b85ddd81d8b6d3a2ff6d5baf5fca10b
 MARKDOWNLINT=davidanson/markdownlint-cli2@sha256:70ead7c0352d22d04bbe612cd96b54ec591538d8f4626cafe391bb2ecf3639ca
 
 echo "== shellcheck =="
-docker run --rm -v "$REPO:/repo:ro" -w /repo "$SHELLCHECK" bin/tm completions/tm.bash tests/*.sh ui/*.sh .githooks/pre-push
+docker run --rm -v "$REPO:/repo:ro" -w /repo "$SHELLCHECK" bin/tm completions/tm.bash tests/*.sh ui/*.sh packaging/*.sh .githooks/pre-push
 echo "No issues."
 
 echo "== markdownlint =="

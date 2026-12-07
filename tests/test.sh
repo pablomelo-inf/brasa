@@ -166,7 +166,11 @@ echo y | q tm kill-all
 tmux has-session -t =keep 2>/dev/null && fail "kill-all: 'y' did not kill" || ok "kill-all: 'y' kills everything"
 
 # --- conf: link, idempotent, never overwrites a backup ----------------------
+# _configured tells the brasa window whether to open its setup assistant: yes until conf ran.
+out=$(tm _configured 2>&1) && fail "_configured: yes before conf" \
+  || { [ -z "$out" ] && ok "_configured: no before conf, silently" || fail "_configured: said $out"; }
 q tm conf
+tm _configured && ok "_configured: yes after conf" || fail "_configured: no after conf"
 [ "$(readlink -f "$HOME/.tmux.conf")" = "$REPO/tmux.conf" ] && ok "conf links tmux.conf" || fail "conf link wrong"
 q tm conf
 [ ! -e "$HOME/.tmux.conf.bak" ] && ok "conf is idempotent (no .bak)" || fail "conf made a .bak on 2nd run"
@@ -296,6 +300,76 @@ rm -f "$ui_dest"
 [ -L "$HOME/.local/bin/tm" ] && ok "ui-install tests left the real tm link alone" || { fail "tm link lost"; q tm link; }
 
 tmux kill-server 2>/dev/null
+
+# --- package mode: tm run from a .deb (/usr/share/brasa), nothing from the network ----------------
+# A copy of the repo with the marker the package carries and the three plugins as the package has them:
+# plain folders (fakes) with a .brasa-commit file naming the commit they are. git is only used here to make
+# those commits; in tm's own runs it is replaced by a stub that logs any call and fails: package mode must
+# need neither git nor the network. Its own HOME and tmux server.
+if command -v git >/dev/null; then
+  g() { git -c user.name=t -c user.email=t@t -c init.defaultBranch=main "$@"; }
+  pkg="$WORK/pkg-share"; ph="$WORK/pkg-home"
+  mkdir -p "$pkg/ui" "$pkg/plugins" "$ph"
+  cp -r "$REPO/bin" "$REPO/completions" "$REPO/tmux.conf" "$REPO/tmux.service" "$pkg/"
+  cp -r "$REPO/ui/icons" "$pkg/ui/"
+  : > "$pkg/package-mode"
+  for n in tpm tmux-resurrect tmux-continuum; do
+    mkdir -p "$pkg/plugins/$n/bin"
+    printf '#!/bin/sh\nexit 0\n' | tee "$pkg/plugins/$n/$n" > "$pkg/plugins/$n/tpm"
+    # TPM's installer only counts a folder as installed when "git remote" works in it: it would try to clone.
+    printf '#!/bin/sh\necho called >> "%s/tpm-install.log"\nexit 1\n' "$WORK" > "$pkg/plugins/$n/bin/install_plugins"
+    chmod +x "$pkg/plugins/$n/$n" "$pkg/plugins/$n/bin/install_plugins" "$pkg/plugins/$n/tpm"
+    q g -C "$pkg/plugins/$n" init; q g -C "$pkg/plugins/$n" add -A; q g -C "$pkg/plugins/$n" commit -m "$n"
+  done
+  mkdir -p "$pkg/plugins/tmux-resurrect/scripts"; printf '#!/bin/sh\n' > "$pkg/plugins/tmux-resurrect/scripts/save.sh"
+  chmod +x "$pkg/plugins/tmux-resurrect/scripts/save.sh"; q g -C "$pkg/plugins/tmux-resurrect" add -A
+  q g -C "$pkg/plugins/tmux-resurrect" commit -m scripts
+  sha_of_plugin() { git -C "$pkg/plugins/$1" rev-parse HEAD; }
+  sed -i -e "s/^TPM_SHA=.*/TPM_SHA=$(sha_of_plugin tpm)/" -e "s/^RESURRECT_SHA=.*/RESURRECT_SHA=$(sha_of_plugin tmux-resurrect)/" \
+    -e "s/^CONTINUUM_SHA=.*/CONTINUUM_SHA=$(sha_of_plugin tmux-continuum)/" "$pkg/bin/tm"
+  for n in tpm tmux-resurrect tmux-continuum; do
+    sha_of_plugin "$n" > "$pkg/plugins/$n/.brasa-commit"; rm -rf "$pkg/plugins/$n/.git"
+  done
+  mkdir -p "$WORK/nogit"
+  printf '#!/bin/sh\necho "$*" >> "%s/nogit.log"\nexit 1\n' "$WORK" > "$WORK/nogit/git"; chmod +x "$WORK/nogit/git"
+  pk() { env HOME="$ph" XDG_DATA_HOME="$ph/.local/share" XDG_CONFIG_HOME="$ph/.config" TMUX_TMPDIR="$WORK/pkg-tmux" \
+    PATH="$WORK/nogit:$WORK/bin:$PATH" "$pkg/bin/tm" "$@"; }
+  mkdir -p "$WORK/pkg-tmux"
+
+  out=$(pk update 2>&1) && fail "package: update should refuse" \
+    || { echo "$out" | grep -qi 'apt' && ok "package: update says updates come through APT" || fail "package: update message ($out)"; }
+  out=$(pk ui-install 2>&1) && echo "$out" | grep -qi 'package' && [ ! -e "$ph/.local/bin/brasa" ] \
+    && ok "package: ui-install has nothing to download (brasa comes with it)" || fail "package: ui-install ($out)"
+  out=$(pk link 2>&1) && echo "$out" | grep -qi 'package' && [ ! -e "$ph/.local/bin/tm" ] \
+    && ok "package: link leaves ~/.local/bin alone (tm is in /usr/bin)" || fail "package: link ($out)"
+  out=$(pk setup 2>&1) && ok "package: setup runs with no network" || fail "package: setup ($out)"
+  [ "$(readlink "$ph/.tmux.conf")" = "$pkg/tmux.conf" ] && pk _configured && ok "package: ~/.tmux.conf points into the package, _configured says yes" \
+    || fail "package: conf link ($(readlink "$ph/.tmux.conf"))"
+  for n in tpm:TPM tmux-resurrect:RESURRECT tmux-continuum:CONTINUUM; do
+    want=$(sed -n "s/^${n#*:}_SHA=//p" "$pkg/bin/tm")
+    [ "$(cat "$ph/.tmux/plugins/${n%%:*}/.brasa-commit" 2>/dev/null)" = "$want" ] && [ -x "$ph/.tmux/plugins/${n%%:*}/tpm" ] \
+      && ok "package: ${n%%:*} copied from the package at its pinned commit" || fail "package: ${n%%:*} not at $want"
+  done
+  [ "$(stat -c %a "$ph/.local/share/tmux/resurrect")" = 700 ] && ok "package: saves folder is 700" || fail "package: saves folder mode"
+  # After an APT upgrade the pinned commits change: a copy on an older commit is replaced by the package's, and
+  # so is a folder from an earlier clone install (a git repo, with no marker).
+  want=$(sed -n 's/^RESURRECT_SHA=//p' "$pkg/bin/tm"); res="$ph/.tmux/plugins/tmux-resurrect"
+  echo 0000000000000000000000000000000000000000 > "$res/.brasa-commit"
+  q pk plugins && [ "$(cat "$res/.brasa-commit")" = "$want" ] \
+    && ok "package: a copy on an older commit is replaced by the package's" || fail "package: stale plugin copy kept"
+  rm -rf "$res"; q g -C "$ph/.tmux/plugins" init tmux-resurrect; q g -C "$res" commit --allow-empty -m earlier-clone
+  q pk plugins && [ "$(cat "$res/.brasa-commit")" = "$want" ] && [ ! -e "$res/.git" ] \
+    && ok "package: a folder from an earlier clone install is replaced too" || fail "package: earlier clone kept"
+  out=$(pk doctor 2>&1)
+  { echo "$out" | grep -q "ok    plugins on the pinned commits" && ! echo "$out" | grep -q "FAIL  tm is not installed in ~/.local/bin" \
+    && echo "$out" | grep -q "ok    tm from the package"; } \
+    && ok "package: doctor is happy without ~/.local/bin/tm" || fail "package: doctor ($out)"
+  [ ! -e "$WORK/tpm-install.log" ] && ok "package: TPM's installer is not run (the plugins are already in place)" || fail "package: TPM's installer ran"
+  [ ! -e "$WORK/nogit.log" ] && ok "package: git was never run" || fail "package: git was run: $(cat "$WORK/nogit.log")"
+  echo y | q pk uninstall
+  [ ! -e "$ph/.tmux.conf" ] && [ -d "$ph/.tmux/plugins/tpm" ] && ok "package: uninstall removes the conf link, keeps the plugins" || fail "package: uninstall"
+  env TMUX_TMPDIR="$WORK/pkg-tmux" tmux kill-server 2>/dev/null
+fi
 
 # --- pre-push hook: no personal data or secrets in a push -------------------
 if command -v git >/dev/null; then
@@ -573,6 +647,34 @@ if [ "${RUN_NETWORK:-0}" = 1 ]; then
     || fail "ExecStop with no server: last -> $(readlink "$XDG_DATA_HOME/tmux/resurrect/last") (was $good_last)"
   tmux kill-server 2>/dev/null
 fi
+
+# --- release preparation (packaging/prepare-release.sh): the bump the release workflow then checks ---
+rel="$WORK/rel"; mkdir -p "$rel/bin" "$rel/ui"
+printf 'TM_VERSION=3.0.1\nUI_VERSION=3.0.0\n' > "$rel/bin/tm"
+printf '[package]\nname = "brasa"\nversion = "3.0.0"\n\n[dependencies]\negui = "0.38.0"\n' > "$rel/ui/Cargo.toml"
+printf '[[package]]\nname = "egui"\nversion = "0.38.0"\n\n[[package]]\nname = "brasa"\nversion = "3.0.0"\n' > "$rel/ui/Cargo.lock"
+printf '# Changelog\n\n## Unreleased\n\n- A thing.\n\n## 3.0.1\n\n- Old.\n' > "$rel/CHANGELOG.md"
+prep() { RELEASE_ROOT="$rel" "$REPO/packaging/prepare-release.sh" "$@"; }
+! q prep && ok "release prep: no version is refused" || fail "release prep: no version was accepted"
+! q prep 3.1 && ok "release prep: 3.1 is not a version" || fail "release prep: 3.1 was accepted"
+! q prep 3.0.1 && ok "release prep: the same version is refused" || fail "release prep: the same version was accepted"
+! q prep 2.9.0 && ok "release prep: an older version is refused" || fail "release prep: an older version was accepted"
+cp "$rel/CHANGELOG.md" "$WORK/cl.bak"
+printf '# Changelog\n\n## Unreleased\n\n## 3.0.1\n' > "$rel/CHANGELOG.md"
+! q prep 3.1.0 && ok "release prep: an empty Unreleased is refused" || fail "release prep: released with nothing in Unreleased"
+cp "$WORK/cl.bak" "$rel/CHANGELOG.md"
+q prep 3.1.0 && ok "release prep 3.1.0 runs" || fail "release prep 3.1.0 failed"
+grep -qx 'TM_VERSION=3.1.0' "$rel/bin/tm" && grep -qx 'UI_VERSION=3.0.0' "$rel/bin/tm" \
+  && ok "release prep: TM_VERSION bumped, the pinned window untouched" || fail "release prep: bin/tm wrong: $(cat "$rel/bin/tm")"
+[ "$(sed -n 's/^version = "\(.*\)"$/\1/p' "$rel/ui/Cargo.toml" | head -1)" = 3.1.0 ] \
+  && grep -qx 'egui = "0.38.0"' "$rel/ui/Cargo.toml" \
+  && ok "release prep: the window's version bumped, dependencies untouched" || fail "release prep: Cargo.toml wrong"
+grep -A1 'name = "brasa"' "$rel/ui/Cargo.lock" | grep -qx 'version = "3.1.0"' \
+  && grep -A1 'name = "egui"' "$rel/ui/Cargo.lock" | grep -qx 'version = "0.38.0"' \
+  && ok "release prep: Cargo.lock follows, only for brasa" || fail "release prep: Cargo.lock wrong"
+[ "$(grep -c '^## ' "$rel/CHANGELOG.md")" = 3 ] && grep -qx '## 3.1.0' "$rel/CHANGELOG.md" && grep -qx '## Unreleased' "$rel/CHANGELOG.md" \
+  && [ "$(awk '/^## 3.1.0$/ { f = 1; next } /^## / { f = 0 } f' "$rel/CHANGELOG.md" | grep -c 'A thing')" = 1 ] \
+  && ok "release prep: Unreleased became 3.1.0 and a new empty Unreleased opens" || fail "release prep: CHANGELOG wrong: $(cat "$rel/CHANGELOG.md")"
 
 echo
 [ "$fails" = 0 ] && echo "all passed" || echo "$fails failed"

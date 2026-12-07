@@ -6,7 +6,9 @@ mod config;
 mod engine;
 mod i18n;
 mod logic;
+mod terminal;
 mod tmux;
+mod wizard;
 
 use eframe::egui;
 use std::env;
@@ -39,7 +41,8 @@ fn main() -> eframe::Result {
         // Matches brasa.desktop (StartupWMClass), so the desktop shows the brasa icon for this window.
         .with_app_id("brasa")
         .with_inner_size([1100.0, 700.0])
-        .with_min_inner_size([760.0, 480.0]);
+        .with_min_inner_size([760.0, 480.0])
+        .with_active(true);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../icons/256x256.png")) {
         viewport = viewport.with_icon(icon);
     }
