@@ -17,6 +17,18 @@ Clone anywhere: `tm` is a link to wherever you cloned. Without an SSH key on Git
 
 **Upgrading from the make-based `tm` (1.x):** run `make setup` once; it replaces the old alias in `~/.bashrc` (backup kept).
 
+### Or from the .deb
+
+No clone, no `make`, no Rust: download `brasa_X.Y.Z_amd64.deb` (or `_arm64`) and `SHA256SUMS` from the [latest release](https://github.com/pablomelo-inf/brasa/releases/latest), then in that folder:
+
+```sh
+sha256sum --ignore-missing -c SHA256SUMS
+sudo apt install ./brasa_X.Y.Z_amd64.deb
+tm setup       # config link, plugins (they come in the package, nothing is downloaded), boot service
+```
+
+It needs only `tmux` (git is recommended, not required) and puts `tm` and `brasa` in `/usr/bin`, with the menu entry, the man pages (`man tm`) and the completions. From the package, `tm update` says updates come through APT: install the newer `.deb` the same way.
+
 ## Updating
 
 `tm update` pulls the repo (fast-forward only), re-links, re-pins plugins and the boot unit if they changed, and reloads the config in running sessions.
@@ -56,7 +68,7 @@ Machine-specific tmux settings go in `~/.tmux.local.conf` (loaded at the end, no
 
 **Contributing:** this repo is public. Run `make hooks` once per clone: the pre-push hook then refuses a push whose new lines or messages carry this machine's home path, hostname or git email, the names of the tmux sessions running here, claude.ai links or a secret (private keys, common token formats). The patterns are read from your machine at push time; nothing personal is stored in the hook.
 
-**Releasing (maintainers):** bump `TM_VERSION` in `bin/tm` and `version` in `ui/Cargo.toml`, add the `## X.Y.Z` section to `CHANGELOG.md`, push the tag `vX.Y.Z`. The release workflow runs the whole CI, checks the versions, builds the window on an x86_64 and an aarch64 runner, opens each build headless against a throwaway tmux, and publishes them with `SHA256SUMS`. Then `make ui-pin VERSION=X.Y.Z`, review the diff of `bin/tm` and commit: from then on `tm ui-install` downloads that release.
+**Releasing (maintainers):** `make release-prep VERSION=X.Y.Z` bumps `TM_VERSION` in `bin/tm`, `version` in `ui/Cargo.toml` (and its lock) and turns `## Unreleased` in `CHANGELOG.md` into `## X.Y.Z`; commit it in a PR, merge, push the tag `vX.Y.Z`. The release workflow runs the whole CI, checks the versions, builds the window and the `.deb` on an x86_64 and an aarch64 runner, opens each build headless against a throwaway tmux, installs the `.deb` in clean Ubuntu containers, and publishes them with `SHA256SUMS`. Then `make ui-pin VERSION=X.Y.Z`, review the diff of `bin/tm` and commit: from then on `tm ui-install` downloads that release.
 
 ## Copy & paste
 
