@@ -1,0 +1,5 @@
+# The three plugins are untouched copies of their pinned commits (so they can be checked against them),
+# with their own tests and git metadata. Nothing here runs them: tm only uses the plugins' own scripts.
+brasa: missing-dep-for-interpreter expect * [usr/share/brasa/plugins/*]
+brasa: package-contains-vcs-control-dir [usr/share/brasa/plugins/*]
+brasa: package-contains-vcs-control-file [usr/share/brasa/plugins/*]

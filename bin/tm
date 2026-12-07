@@ -433,21 +433,27 @@ pin() { # DIR SHA
   git -C "$1" checkout -q "$2" 2>/dev/null || { git -C "$1" fetch -q origin && git -C "$1" checkout -q "$2"; }
 }
 
-# A plugin's folder, cloned if missing: from the package's own copy when packaged, else from GitHub.
-get_plugin() { # NAME GITHUB_OWNER
-  [ -d "$PLUGINS/$1" ] && return 0
-  if [ $PACKAGED = 1 ]; then git clone -q "$REPO/plugins/$1" "$PLUGINS/$1"
-  else git clone -q "https://github.com/$2/$1" "$PLUGINS/$1"; fi
+# A plugin's folder: cloned from GitHub if missing. Packaged, it is a copy of the package's own (git refuses to
+# read a repo another user owns, so no clone), replaced whenever it is not on the pinned commit: an APT upgrade
+# that changed the pins leaves the old copy behind, and the copy has no remote to fetch the new commit from.
+get_plugin() { # NAME GITHUB_OWNER SHA
+  if [ $PACKAGED = 1 ]; then
+    [ "$(git -C "$PLUGINS/$1" rev-parse HEAD 2>/dev/null)" = "$3" ] && return 0
+    rm -rf -- "${PLUGINS:?}/$1" && mkdir -p "$PLUGINS" \
+      && cp -R --preserve=mode,timestamps "$REPO/plugins/$1" "$PLUGINS/$1"
+  else
+    [ -d "$PLUGINS/$1" ] || git clone -q "https://github.com/$2/$1" "$PLUGINS/$1"
+  fi
 }
 
 cmd_plugins() {
   need_tmux
-  get_plugin tpm tmux-plugins || die "Could not clone TPM."
+  get_plugin tpm tmux-plugins "$TPM_SHA" || die "Could not clone TPM."
   # TPM runs on the next step, so pin it first: nothing from GitHub HEAD gets executed.
   pin "$PLUGINS/tpm" "$TPM_SHA" || die "Could not pin TPM to $TPM_SHA."
   # Packaged: the other two come from the package too (TPM, finding them there, downloads nothing).
   if [ $PACKAGED = 1 ]; then
-    get_plugin tmux-resurrect tmux-plugins && get_plugin tmux-continuum tmux-plugins || die "Could not copy the plugins from the package."
+    get_plugin tmux-resurrect tmux-plugins "$RESURRECT_SHA" && get_plugin tmux-continuum tmux-plugins "$CONTINUUM_SHA" || die "Could not copy the plugins from the package."
   fi
   # TPM reads the plugin path from the tmux server: make sure one is running and reload the config.
   local started=0 rc

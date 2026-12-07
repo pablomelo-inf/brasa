@@ -14,6 +14,8 @@ help:
 	@echo "make ui-test      Tests of the window: fmt, clippy, unit and interface tests (in docker)"
 	@echo "make ui-smoke     Open the built window headless against a throwaway tmux and check it lists the sessions"
 	@echo "make ui-release   The window for this machine's CPU, as released: dist/brasa-ARCH-linux"
+	@echo "make deb           The .deb of this CPU (after make ui-release): dist/brasa_VERSION_ARCH.deb"
+	@echo "make deb-test      Install that .deb in clean Ubuntu 22.04 and 24.04 containers and use it"
 	@echo "make ui-pin VERSION=x.y.z  Pin a published release's window (version + SHA256) in bin/tm"
 	@echo "make hooks        Enable the git hooks of this repo (pre-push: no personal data or secrets in a push)"
 	@echo "Session commands: bin/tm help (after setup, just: tm help)"
@@ -44,6 +46,13 @@ ui:
 # Built in the Ubuntu 22.04 toolchain: runs there and on newer distros. CI builds each CPU on its own runner.
 ui-release:
 	@"$(DIR)/ui/release.sh"
+
+# The .deb of this CPU from dist/brasa-ARCH-linux (make ui-release first); deb-test installs it in clean Ubuntu containers.
+deb:
+	@"$(DIR)/packaging/deb.sh"
+
+deb-test:
+	@"$(DIR)/packaging/test-deb.sh"
 
 ui-pin:
 	@"$(DIR)/ui/pin.sh" "$(VERSION)"

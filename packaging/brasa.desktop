@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=brasa
+Comment=Manage your tmux sessions
+Exec=tm ui
+Icon=brasa
+Terminal=false
+Categories=Utility;System;
+StartupWMClass=brasa
+Keywords=tmux;terminal;session;

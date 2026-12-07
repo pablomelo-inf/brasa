@@ -342,6 +342,12 @@ if command -v git >/dev/null; then
       && ok "package: ${n%%:*} copied from the package at its pinned commit" || fail "package: ${n%%:*} not at $want"
   done
   [ "$(stat -c %a "$ph/.local/share/tmux/resurrect")" = 700 ] && ok "package: saves folder is 700" || fail "package: saves folder mode"
+  # After an APT upgrade the pinned commits change: a copy at an older, unrelated commit is replaced by the
+  # package's (it has no remote to fetch from, and git refuses to read a repo that root owns).
+  rm -rf "$ph/.tmux/plugins/tmux-resurrect"; q g -C "$ph/.tmux/plugins" init tmux-resurrect
+  q g -C "$ph/.tmux/plugins/tmux-resurrect" commit --allow-empty -m stale
+  q pk plugins && [ "$(git -C "$ph/.tmux/plugins/tmux-resurrect" rev-parse HEAD)" = "$(sed -n 's/^RESURRECT_SHA=//p' "$pkg/bin/tm")" ] \
+    && ok "package: a stale plugin copy is replaced by the package's" || fail "package: stale plugin copy kept"
   out=$(pk doctor 2>&1)
   { echo "$out" | grep -q "ok    plugins on the pinned commits" && ! echo "$out" | grep -q "FAIL  tm is not installed in ~/.local/bin" \
     && echo "$out" | grep -q "ok    tm from the package"; } \

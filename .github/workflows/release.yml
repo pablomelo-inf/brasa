@@ -1,7 +1,7 @@
 name: Release
 
 # A tag vX.Y.Z (equal to TM_VERSION in bin/tm and the version in ui/Cargo.toml) publishes a GitHub release
-# with the brasa window for x86_64 and aarch64 and their SHA256SUMS. Then pin it in bin/tm, so
+# with the brasa window and the .deb for x86_64 and aarch64 and their SHA256SUMS. Then pin it in bin/tm, so
 # "tm ui-install" downloads exactly those files: make ui-pin VERSION=X.Y.Z, review, commit.
 # First the whole CI (tests, lint, audit with trivy) on the tagged commit: nothing is built or published unless it passes.
 # No third-party actions: only checkout (pinned) and the gh CLI that the runners ship.
@@ -78,11 +78,13 @@ jobs:
         env:
           ARCH: ${{ matrix.arch }}
         run: make --no-print-directory ui-smoke BIN="dist/brasa-$ARCH-linux"
+      - name: The .deb (plugins fetched at their pinned commits), installed and used in clean Ubuntu 22.04 and 24.04
+        run: make --no-print-directory deb deb-test
       - name: Upload to the draft release
         env:
           GH_TOKEN: ${{ github.token }}
           ARCH: ${{ matrix.arch }}
-        run: gh release upload "$GITHUB_REF_NAME" "dist/brasa-$ARCH-linux"
+        run: gh release upload "$GITHUB_REF_NAME" "dist/brasa-$ARCH-linux" dist/brasa_*.deb
 
   publish:
     name: SHA256SUMS and publish
@@ -98,8 +100,8 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           mkdir dl && cd dl
-          gh release download "$GITHUB_REF_NAME" --pattern 'brasa-*'
-          sha256sum brasa-* > SHA256SUMS
+          gh release download "$GITHUB_REF_NAME" --pattern 'brasa*'
+          sha256sum brasa* > SHA256SUMS
           cat SHA256SUMS
           gh release upload "$GITHUB_REF_NAME" SHA256SUMS
           gh release edit "$GITHUB_REF_NAME" --draft=false
