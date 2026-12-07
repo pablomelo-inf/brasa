@@ -648,6 +648,34 @@ if [ "${RUN_NETWORK:-0}" = 1 ]; then
   tmux kill-server 2>/dev/null
 fi
 
+# --- release preparation (packaging/prepare-release.sh): the bump the release workflow then checks ---
+rel="$WORK/rel"; mkdir -p "$rel/bin" "$rel/ui"
+printf 'TM_VERSION=3.0.1\nUI_VERSION=3.0.0\n' > "$rel/bin/tm"
+printf '[package]\nname = "brasa"\nversion = "3.0.0"\n\n[dependencies]\negui = "0.38.0"\n' > "$rel/ui/Cargo.toml"
+printf '[[package]]\nname = "egui"\nversion = "0.38.0"\n\n[[package]]\nname = "brasa"\nversion = "3.0.0"\n' > "$rel/ui/Cargo.lock"
+printf '# Changelog\n\n## Unreleased\n\n- A thing.\n\n## 3.0.1\n\n- Old.\n' > "$rel/CHANGELOG.md"
+prep() { RELEASE_ROOT="$rel" "$REPO/packaging/prepare-release.sh" "$@"; }
+! q prep && ok "release prep: no version is refused" || fail "release prep: no version was accepted"
+! q prep 3.1 && ok "release prep: 3.1 is not a version" || fail "release prep: 3.1 was accepted"
+! q prep 3.0.1 && ok "release prep: the same version is refused" || fail "release prep: the same version was accepted"
+! q prep 2.9.0 && ok "release prep: an older version is refused" || fail "release prep: an older version was accepted"
+cp "$rel/CHANGELOG.md" "$WORK/cl.bak"
+printf '# Changelog\n\n## Unreleased\n\n## 3.0.1\n' > "$rel/CHANGELOG.md"
+! q prep 3.1.0 && ok "release prep: an empty Unreleased is refused" || fail "release prep: released with nothing in Unreleased"
+cp "$WORK/cl.bak" "$rel/CHANGELOG.md"
+q prep 3.1.0 && ok "release prep 3.1.0 runs" || fail "release prep 3.1.0 failed"
+grep -qx 'TM_VERSION=3.1.0' "$rel/bin/tm" && grep -qx 'UI_VERSION=3.0.0' "$rel/bin/tm" \
+  && ok "release prep: TM_VERSION bumped, the pinned window untouched" || fail "release prep: bin/tm wrong: $(cat "$rel/bin/tm")"
+[ "$(sed -n 's/^version = "\(.*\)"$/\1/p' "$rel/ui/Cargo.toml" | head -1)" = 3.1.0 ] \
+  && grep -qx 'egui = "0.38.0"' "$rel/ui/Cargo.toml" \
+  && ok "release prep: the window's version bumped, dependencies untouched" || fail "release prep: Cargo.toml wrong"
+grep -A1 'name = "brasa"' "$rel/ui/Cargo.lock" | grep -qx 'version = "3.1.0"' \
+  && grep -A1 'name = "egui"' "$rel/ui/Cargo.lock" | grep -qx 'version = "0.38.0"' \
+  && ok "release prep: Cargo.lock follows, only for brasa" || fail "release prep: Cargo.lock wrong"
+[ "$(grep -c '^## ' "$rel/CHANGELOG.md")" = 3 ] && grep -qx '## 3.1.0' "$rel/CHANGELOG.md" && grep -qx '## Unreleased' "$rel/CHANGELOG.md" \
+  && [ "$(awk '/^## 3.1.0$/ { f = 1; next } /^## / { f = 0 } f' "$rel/CHANGELOG.md" | grep -c 'A thing')" = 1 ] \
+  && ok "release prep: Unreleased became 3.1.0 and a new empty Unreleased opens" || fail "release prep: CHANGELOG wrong: $(cat "$rel/CHANGELOG.md")"
+
 echo
 [ "$fails" = 0 ] && echo "all passed" || echo "$fails failed"
 # Not "exit $fails": 256 failures would wrap around to 0 (success).
