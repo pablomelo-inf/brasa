@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- brasa has a menu bar (File, Edit, Session, View, Help) with the same actions as the buttons and keys, their keys shown beside them, plus Copy and Paste for the terminal and an About box. The logo of the icon (a prompt and an ember) now sits in the header and in the assistant, in place of a plain dot.
+- `ui/try-assistant.sh` opens the window as on a machine not set up yet, in a throwaway HOME and tmux server, to see the setup assistant without touching your own.
+
 - `tm` from a package (`/usr/share/brasa`, marked by a `package-mode` file): `tm plugins` copies TPM, resurrect and continuum from the package's own git repos at the same audited commits, with no network; `tm update` says updates come through APT; `tm link` and `tm ui-install` have nothing to do (tm, its completions and brasa come with the package); `tm doctor` does not ask for `~/.local/bin/tm`. Nothing changes when `tm` runs from a clone.
 
 - The screen on the right of the brasa window is now a real terminal: `tmux attach` to the selected session (one client that follows the selection), with colors, the cursor, the mouse wheel and the keyboard once clicked (`Ctrl+b` included). The window's own client does not count as "in use". The search uses tmux's copy mode, over the whole history. Copy and paste as in VS Code's terminal: drag selects (double click: a word), Ctrl+C copies a selection and interrupts without one, Ctrl+Shift+C copies, Ctrl+V, Ctrl+Shift+V and Shift+Insert paste (marked as a paste, so it cannot run hidden commands); copies made inside tmux reach the clipboard (OSC 52). The window now has clipboard access at all (it was built without it). Built on alacritty_terminal; the binary still links only the C library.

@@ -69,6 +69,7 @@ enum Dialog {
     New { name: String, dir: String },
     Rename { old: String, to: String },
     Kill(String),
+    About,
 }
 
 /// What the person did in the dialog this frame.
@@ -429,6 +430,7 @@ impl BrasaApp {
         self.keys(&ctx);
         self.follow_selection(&ctx);
 
+        egui::Panel::top("menus").show(ui, |ui| self.menu_bar(ui, &ctx));
         egui::Panel::top("top").show(ui, |ui| self.top_bar(ui, &ctx));
         egui::Panel::bottom("status").show(ui, |ui| self.status_line(ui));
         egui::Panel::left("bar")
@@ -588,11 +590,82 @@ impl BrasaApp {
         }
     }
 
+    /// File, Edit, Session, View, Help: every item is something a button or a key already does.
+    fn menu_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let t = self.t();
+        let (has_session, in_use) = (
+            self.current().is_some(),
+            self.current().is_some_and(|s| s.attached()),
+        );
+        let selection = self.live().is_some_and(|t| t.selection_text().is_some());
+        let terminal = self.live().is_some();
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button(t.menu_file, |ui| {
+                if item(ui, t.m_new, "N", true).clicked() {
+                    self.ask_new();
+                }
+                if item(ui, t.m_save, "S", true).clicked() {
+                    self.run(Action::Save, ctx);
+                }
+                ui.separator();
+                if item(ui, t.quit, "", true).clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+            ui.menu_button(t.menu_edit, |ui| {
+                if item(ui, t.copy, "Ctrl+Shift+C", selection).clicked()
+                    && let Some(text) = self.live().and_then(|t| t.selection_text())
+                {
+                    ctx.copy_text(text);
+                }
+                if item(ui, t.paste, "Ctrl+Shift+V", terminal).clicked() {
+                    // The terminal takes the pasted text only while it has the keyboard.
+                    if let Some(id) = self.terminal_id {
+                        ctx.memory_mut(|m| m.request_focus(id));
+                    }
+                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                }
+                ui.separator();
+                if item(ui, t.find_screen, "F", true).clicked() {
+                    self.focus_search = true;
+                }
+            });
+            ui.menu_button(t.menu_session, |ui| {
+                if item(ui, t.m_open, "Enter", has_session).clicked() {
+                    self.on_current(Action::Open, ctx);
+                }
+                if item(ui, t.m_rename, "R", has_session).clicked() {
+                    self.ask_rename();
+                }
+                if item(ui, t.m_detach, "D", in_use).clicked() {
+                    self.detach(ctx);
+                }
+                ui.separator();
+                if item(ui, t.m_kill, "Del", has_session).clicked() {
+                    self.ask_kill();
+                }
+            });
+            ui.menu_button(t.menu_view, |ui| {
+                // Shown as selected while the list is open, like a checked item.
+                let list =
+                    egui::Button::selectable(!self.list_hidden, t.m_list).shortcut_text("Ctrl+B");
+                if ui.add(list).clicked() {
+                    self.list_hidden = !self.list_hidden;
+                }
+            });
+            ui.menu_button(t.menu_help, |ui| {
+                if item(ui, t.about, "", true).clicked() {
+                    self.open_dialog(Dialog::About);
+                }
+            });
+        });
+    }
+
     fn top_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let t = self.t();
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            dot(ui, color::EMBER, 6.0);
+            logo(ui, 34.0, t.logo);
             ui.label(RichText::new("brasa").strong().size(18.0));
             ui.add_space(12.0);
             let c = logic::counts(&self.sessions);
@@ -896,6 +969,19 @@ impl BrasaApp {
                         });
                     }
                 }
+                Dialog::About => {
+                    ui.horizontal(|ui| {
+                        logo(ui, 48.0, t.logo);
+                        ui.vertical(|ui| {
+                            ui.heading(format!("brasa {}", env!("CARGO_PKG_VERSION")));
+                            ui.label(RichText::new(t.about_text).color(color::MUTED));
+                        });
+                    });
+                    ui.add_space(8.0);
+                    if primary(ui, t.ok).clicked() || enter {
+                        return Outcome::Close;
+                    }
+                }
                 Dialog::Kill(name) => {
                     ui.heading(fill(t.kill_title, &name));
                     ui.label(RichText::new(t.kill_text).color(color::MUTED));
@@ -982,6 +1068,46 @@ fn dot(ui: &mut egui::Ui, color: Color32, radius: f32) {
     ui.painter().circle_filled(rect.center(), radius, color);
 }
 
+/// The mark of the icon (ui/icons/brasa.svg): a prompt and an ember on a dark tile. Drawn, so it
+/// stays sharp at any size and needs no image decoder. NAME is what screen readers say.
+fn logo(ui: &mut egui::Ui, size: f32, name: &str) {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, name));
+    let (p, k) = (ui.painter(), size / 64.0);
+    let at = |x: f32, y: f32| rect.min + egui::vec2(x * k, y * k);
+    p.rect_filled(rect, 14.0 * k, Color32::from_rgb(0x1a, 0x1b, 0x1f));
+    // A thin edge, or the tile disappears into the dark window around it.
+    p.rect_stroke(
+        rect,
+        14.0 * k,
+        egui::Stroke::new(1.0, color::MUTED.gamma_multiply(0.5)),
+        egui::StrokeKind::Inside,
+    );
+    let ink = Color32::from_rgb(0xf2, 0xf1, 0xec);
+    let chevron = [at(16.0, 22.0), at(28.0, 32.0), at(16.0, 42.0)];
+    p.add(egui::Shape::line(
+        chevron.to_vec(),
+        egui::Stroke::new(5.0 * k, ink),
+    ));
+    // Round ends and corner, as in the SVG.
+    for point in chevron {
+        p.circle_filled(point, 2.5 * k, ink);
+    }
+    p.circle_filled(at(41.0, 41.0), 10.0 * k, color::EMBER.gamma_multiply(0.22));
+    p.rect_filled(
+        egui::Rect::from_min_size(at(33.0, 38.0), egui::vec2(16.0 * k, 6.0 * k)),
+        3.0 * k,
+        color::EMBER,
+    );
+    p.circle_filled(at(46.0, 28.0), 2.0 * k, color::SPARK);
+}
+
+/// A menu item with its key shown at the right; off (greyed) when it does not apply.
+fn item(ui: &mut egui::Ui, text: &str, key: &str, enabled: bool) -> egui::Response {
+    let button = egui::Button::new(text).shortcut_text(key);
+    ui.add_enabled(enabled, button)
+}
+
 fn muted(text: &str) -> RichText {
     RichText::new(text).color(color::MUTED)
 }
@@ -991,7 +1117,7 @@ fn assistant_page(ui: &mut egui::Ui, a: &mut Assistant, lang: &mut Lang) -> Wiz 
     let t = lang.texts();
     let mut act = Wiz::Stay;
     ui.horizontal(|ui| {
-        dot(ui, color::EMBER, 8.0);
+        logo(ui, 40.0, t.logo);
         ui.label(RichText::new("brasa").strong().size(24.0));
     });
     ui.add_space(20.0);
@@ -1564,6 +1690,113 @@ mod tests {
         h.key_press_modifiers(Modifiers::COMMAND, Key::B);
         h.run();
         assert!(h.query_by_label("book").is_some());
+    }
+
+    /// Opens the menu TITLE and clicks ITEM in it (an item's name ends with its key).
+    fn menu(h: &mut Harness<'static, BrasaApp>, title: &str, item: &str) {
+        click(h, title);
+        h.get_by_label_contains(item).click();
+        h.run();
+    }
+
+    #[test]
+    fn the_menu_bar_has_the_usual_menus() {
+        let h = english("menus", fake(&["api"]));
+        for title in ["File", "Edit", "Session", "View", "Help"] {
+            assert!(h.query_by_label(title).is_some(), "{title}");
+        }
+    }
+
+    #[test]
+    fn the_menus_in_portuguese() {
+        let h = window(fake(&["api"]), lang_file("menus-pt", Some("pt")), None);
+        for title in ["Arquivo", "Editar", "Sessão", "Exibir", "Ajuda"] {
+            assert!(h.query_by_label(title).is_some(), "{title}");
+        }
+    }
+
+    #[test]
+    fn the_file_menu_makes_and_saves_sessions() {
+        let f = fake(&["api"]);
+        let mut h = english("file-menu", f.clone());
+        menu(&mut h, "File", "New session…");
+        assert!(h.query_by_label("Name").is_some());
+        h.get_by_label("Cancel").click();
+        h.run();
+        menu(&mut h, "File", "Save all sessions");
+        assert_eq!(calls(&f), [["save"]]);
+    }
+
+    #[test]
+    fn the_session_menu_acts_on_the_selected_session() {
+        let f = fake(&["api", "book"]);
+        let mut h = english("session-menu", f.clone());
+        menu(&mut h, "Session", "Open in a terminal window");
+        menu(&mut h, "Session", "Rename session…");
+        assert!(h.query_by_label("Rename \"api\"").is_some());
+        h.get_by_label("Cancel").click();
+        h.run();
+        menu(&mut h, "Session", "Kill session…");
+        assert!(h.query_by_label("Kill \"api\"?").is_some());
+        h.get_by_label("Cancel").click();
+        h.run();
+        menu(&mut h, "Session", "Detach clients");
+        // Asking is not doing: only the open and the detach ran.
+        assert_eq!(
+            calls(&f),
+            [vec!["open", "--", "api"], vec!["detach", "api"]]
+        );
+    }
+
+    #[test]
+    fn the_view_menu_folds_the_list_and_finds_on_the_screen() {
+        let mut h = english("view-menu", fake(&["api", "book"]));
+        menu(&mut h, "View", "Session list");
+        assert!(h.query_by_label("book").is_none());
+        menu(&mut h, "View", "Session list");
+        assert!(h.query_by_label("book").is_some());
+        menu(&mut h, "Edit", "Find on screen");
+        h.event(egui::Event::Text("api".into()));
+        h.run();
+        assert!(h.query_by_label("1 match").is_some());
+    }
+
+    #[test]
+    fn help_tells_what_brasa_is_and_its_version() {
+        let mut h = english("about", fake(&["api"]));
+        menu(&mut h, "Help", "About brasa");
+        assert!(
+            h.query_by_label(concat!("brasa ", env!("CARGO_PKG_VERSION")))
+                .is_some()
+        );
+        h.get_by_label("OK").click();
+        h.run();
+        assert!(
+            h.query_by_label(concat!("brasa ", env!("CARGO_PKG_VERSION")))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn quit_closes_the_window() {
+        let mut h = english("quit", fake(&["api"]));
+        click(&mut h, "File");
+        h.get_by_label_contains("Quit").click();
+        h.step();
+        let closing = h
+            .output()
+            .viewport_output
+            .values()
+            .any(|v| v.commands.contains(&egui::ViewportCommand::Close));
+        assert!(closing);
+    }
+
+    #[test]
+    fn the_logo_is_the_icon_not_a_dot() {
+        let h = english("logo", fake(&["api"]));
+        assert!(h.query_by_label("brasa logo").is_some());
+        let h = window(unconfigured(&["api"]), lang_file("logo-wiz", None), None);
+        assert!(h.query_by_label("brasa logo").is_some());
     }
 
     #[test]
