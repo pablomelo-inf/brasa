@@ -301,6 +301,56 @@ rm -f "$ui_dest"
 
 tmux kill-server 2>/dev/null
 
+# --- package mode: tm run from a .deb (/usr/share/brasa), nothing from the network ----------------
+# A copy of the repo with the marker the package carries and the three plugins as local git repos (fakes
+# at their own commits). Its own HOME and tmux server; GIT_ALLOW_PROTOCOL=file makes any network clone fail.
+if command -v git >/dev/null; then
+  g() { git -c user.name=t -c user.email=t@t -c init.defaultBranch=main "$@"; }
+  pkg="$WORK/pkg-share"; ph="$WORK/pkg-home"
+  mkdir -p "$pkg/ui" "$pkg/plugins" "$ph"
+  cp -r "$REPO/bin" "$REPO/completions" "$REPO/tmux.conf" "$REPO/tmux.service" "$pkg/"
+  cp -r "$REPO/ui/icons" "$pkg/ui/"
+  : > "$pkg/package-mode"
+  for n in tpm tmux-resurrect tmux-continuum; do
+    mkdir -p "$pkg/plugins/$n/bin"
+    printf '#!/bin/sh\nexit 0\n' | tee "$pkg/plugins/$n/$n" "$pkg/plugins/$n/bin/install_plugins" > "$pkg/plugins/$n/tpm"
+    chmod +x "$pkg/plugins/$n/$n" "$pkg/plugins/$n/bin/install_plugins" "$pkg/plugins/$n/tpm"
+    q g -C "$pkg/plugins/$n" init; q g -C "$pkg/plugins/$n" add -A; q g -C "$pkg/plugins/$n" commit -m "$n"
+  done
+  mkdir -p "$pkg/plugins/tmux-resurrect/scripts"; printf '#!/bin/sh\n' > "$pkg/plugins/tmux-resurrect/scripts/save.sh"
+  chmod +x "$pkg/plugins/tmux-resurrect/scripts/save.sh"; q g -C "$pkg/plugins/tmux-resurrect" add -A
+  q g -C "$pkg/plugins/tmux-resurrect" commit -m scripts
+  sha_of_plugin() { git -C "$pkg/plugins/$1" rev-parse HEAD; }
+  sed -i -e "s/^TPM_SHA=.*/TPM_SHA=$(sha_of_plugin tpm)/" -e "s/^RESURRECT_SHA=.*/RESURRECT_SHA=$(sha_of_plugin tmux-resurrect)/" \
+    -e "s/^CONTINUUM_SHA=.*/CONTINUUM_SHA=$(sha_of_plugin tmux-continuum)/" "$pkg/bin/tm"
+  pk() { env HOME="$ph" XDG_DATA_HOME="$ph/.local/share" XDG_CONFIG_HOME="$ph/.config" TMUX_TMPDIR="$WORK/pkg-tmux" \
+    GIT_ALLOW_PROTOCOL=file PATH="$WORK/bin:$PATH" "$pkg/bin/tm" "$@"; }
+  mkdir -p "$WORK/pkg-tmux"
+
+  out=$(pk update 2>&1) && fail "package: update should refuse" \
+    || { echo "$out" | grep -qi 'apt' && ok "package: update says updates come through APT" || fail "package: update message ($out)"; }
+  out=$(pk ui-install 2>&1) && echo "$out" | grep -qi 'package' && [ ! -e "$ph/.local/bin/brasa" ] \
+    && ok "package: ui-install has nothing to download (brasa comes with it)" || fail "package: ui-install ($out)"
+  out=$(pk link 2>&1) && echo "$out" | grep -qi 'package' && [ ! -e "$ph/.local/bin/tm" ] \
+    && ok "package: link leaves ~/.local/bin alone (tm is in /usr/bin)" || fail "package: link ($out)"
+  out=$(pk setup 2>&1) && ok "package: setup runs with no network" || fail "package: setup ($out)"
+  [ "$(readlink "$ph/.tmux.conf")" = "$pkg/tmux.conf" ] && pk _configured && ok "package: ~/.tmux.conf points into the package, _configured says yes" \
+    || fail "package: conf link ($(readlink "$ph/.tmux.conf"))"
+  for n in tpm:TPM tmux-resurrect:RESURRECT tmux-continuum:CONTINUUM; do
+    want=$(sed -n "s/^${n#*:}_SHA=//p" "$pkg/bin/tm")
+    [ -d "$ph/.tmux/plugins/${n%%:*}/.git" ] && [ "$(git -C "$ph/.tmux/plugins/${n%%:*}" rev-parse HEAD)" = "$want" ] \
+      && ok "package: ${n%%:*} copied from the package at its pinned commit" || fail "package: ${n%%:*} not at $want"
+  done
+  [ "$(stat -c %a "$ph/.local/share/tmux/resurrect")" = 700 ] && ok "package: saves folder is 700" || fail "package: saves folder mode"
+  out=$(pk doctor 2>&1)
+  { echo "$out" | grep -q "ok    plugins on the pinned commits" && ! echo "$out" | grep -q "FAIL  tm is not installed in ~/.local/bin" \
+    && echo "$out" | grep -q "ok    tm from the package"; } \
+    && ok "package: doctor is happy without ~/.local/bin/tm" || fail "package: doctor ($out)"
+  echo y | q pk uninstall
+  [ ! -e "$ph/.tmux.conf" ] && [ -d "$ph/.tmux/plugins/tpm" ] && ok "package: uninstall removes the conf link, keeps the plugins" || fail "package: uninstall"
+  env TMUX_TMPDIR="$WORK/pkg-tmux" tmux kill-server 2>/dev/null
+fi
+
 # --- pre-push hook: no personal data or secrets in a push -------------------
 if command -v git >/dev/null; then
   g() { git -c user.name=t -c user.email=hook-test@example.org -c init.defaultBranch=main "$@"; }
