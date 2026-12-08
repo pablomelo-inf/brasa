@@ -107,20 +107,119 @@ const BAR: f32 = 12.0;
 /// The shortest the bar's thumb gets, as a fraction of the track, so it can always be seen and hit.
 pub const MIN_THUMB: f32 = 0.06;
 
-/// Cells next to each other on a line with the same colors, drawn together.
+/// How a cell's underline is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Underline {
+    Single,
+    Double,
+    Curl,
+    Dotted,
+    Dashed,
+}
+
+/// The text style of a cell, apart from its colors: what the program asked for with bold, italic, dim,
+/// the underlines and strike-through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Style {
+    bold: bool,
+    italic: bool,
+    dim: bool,
+    strike: bool,
+    underline: Option<Underline>,
+}
+
+impl Style {
+    fn of(flags: Flags) -> Style {
+        let underline = [
+            (Flags::UNDERCURL, Underline::Curl),
+            (Flags::DOUBLE_UNDERLINE, Underline::Double),
+            (Flags::DOTTED_UNDERLINE, Underline::Dotted),
+            (Flags::DASHED_UNDERLINE, Underline::Dashed),
+            (Flags::UNDERLINE, Underline::Single),
+        ]
+        .into_iter()
+        .find(|(flag, _)| flags.intersects(*flag))
+        .map(|(_, kind)| kind);
+        Style {
+            bold: flags.intersects(Flags::BOLD),
+            italic: flags.intersects(Flags::ITALIC),
+            dim: flags.intersects(Flags::DIM),
+            strike: flags.intersects(Flags::STRIKEOUT),
+            underline,
+        }
+    }
+}
+
+/// The lines that draw a style's underline and strike-through over CELLS cells starting at AT (the row's
+/// top left): each one is the two ends of a segment.
+fn decoration_lines(
+    style: Style,
+    at: egui::Pos2,
+    cell: egui::Vec2,
+    cells: usize,
+) -> Vec<[egui::Pos2; 2]> {
+    let width = cell.x * cells as f32;
+    let base = at.y + cell.y - 2.0;
+    let line = |y: f32| [egui::pos2(at.x, y), egui::pos2(at.x + width, y)];
+    let mut lines = Vec::new();
+    match style.underline {
+        None => {}
+        Some(Underline::Single) => lines.push(line(base)),
+        Some(Underline::Double) => {
+            lines.push(line(base));
+            lines.push(line(base - 3.0));
+        }
+        Some(Underline::Curl) => {
+            // A zigzag, two segments per cell.
+            let step = cell.x / 2.0;
+            for k in 0..cells * 2 {
+                let (x0, up0) = (at.x + k as f32 * step, k % 2 == 0);
+                let y = |up: bool| if up { base - 2.0 } else { base };
+                lines.push([egui::pos2(x0, y(up0)), egui::pos2(x0 + step, y(!up0))]);
+            }
+        }
+        Some(Underline::Dotted) => {
+            // A dot every other quarter of a cell.
+            let step = cell.x / 4.0;
+            for k in (0..cells * 4).step_by(2) {
+                let x = at.x + k as f32 * step;
+                lines.push([egui::pos2(x, base), egui::pos2(x + step, base)]);
+            }
+        }
+        Some(Underline::Dashed) => {
+            // A dash of three quarters of a cell, one quarter apart.
+            let step = cell.x / 4.0;
+            for k in (0..cells * 4).step_by(4) {
+                let x = at.x + k as f32 * step;
+                lines.push([egui::pos2(x, base), egui::pos2(x + 3.0 * step, base)]);
+            }
+        }
+    }
+    if style.strike {
+        lines.push(line(at.y + cell.y / 2.0));
+    }
+    lines
+}
+
+/// Cells next to each other on a line with the same colors and style, drawn together.
 #[derive(Default)]
 struct Run {
     line: i32,
     col: usize,
     fg: Color32,
     bg: Option<Color32>,
+    style: Style,
     text: String,
     cells: usize,
 }
 
 impl Run {
-    fn joins(&self, line: i32, col: usize, fg: Color32, bg: Option<Color32>) -> bool {
-        self.line == line && self.col + self.cells == col && self.fg == fg && self.bg == bg
+    fn joins(&self, line: i32, col: usize, fg: Color32, bg: Option<Color32>, style: Style) -> bool {
+        self.line == line
+            && self.col + self.cells == col
+            && self.fg == fg
+            && self.bg == bg
+            && self.style == style
     }
 
     fn draw(&self, p: &egui::Painter, at: egui::Pos2, cell: egui::Vec2, font: &egui::FontId) {
@@ -128,14 +227,37 @@ impl Run {
             let size = egui::vec2(cell.x * self.cells as f32, cell.y);
             p.rect_filled(egui::Rect::from_min_size(at, size), 0.0, bg);
         }
+        // Dim: the text fades toward whatever is behind it.
+        let fg = if self.style.dim {
+            self.fg.gamma_multiply(0.6)
+        } else {
+            self.fg
+        };
         if !self.text.trim().is_empty() {
-            p.text(
-                at,
-                egui::Align2::LEFT_TOP,
-                &self.text,
-                font.clone(),
-                self.fg,
-            );
+            let draw_at = |at: egui::Pos2| {
+                let mut job = egui::text::LayoutJob::default();
+                job.append(
+                    &self.text,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: font.clone(),
+                        color: fg,
+                        italics: self.style.italic,
+                        ..Default::default()
+                    },
+                );
+                let galley = p.layout_job(job);
+                p.galley(at, galley, fg);
+            };
+            draw_at(at);
+            if self.style.bold {
+                // The built-in monospace font has no bold: the same text again, a little to the side.
+                draw_at(at + egui::vec2(0.6, 0.0));
+            }
+        }
+        let stroke = egui::Stroke::new(1.0, fg);
+        for [a, b] in decoration_lines(self.style, at, cell, self.cells) {
+            p.line_segment([a, b], stroke);
         }
     }
 }
@@ -719,13 +841,15 @@ impl Terminal {
             };
             let line = c.point.line.0;
             let col = c.point.column.0;
-            if !run.joins(line, col, fg, bg) {
+            let style = Style::of(c.flags);
+            if !run.joins(line, col, fg, bg, style) {
                 run.draw(&p, at(run.line, run.col), cell, font);
                 run = Run {
                     line,
                     col,
                     fg,
                     bg,
+                    style,
                     text: String::new(),
                     cells: 0,
                 };
@@ -2033,6 +2157,87 @@ mod tests {
             !h.state().text().contains("^[[<0;1;1M"),
             "and nothing is sent"
         );
+    }
+
+    #[test]
+    fn a_cell_style_comes_from_its_flags() {
+        let plain = Style::of(Flags::empty());
+        assert_eq!(plain, Style::default());
+        let s = Style::of(Flags::BOLD | Flags::ITALIC | Flags::STRIKEOUT);
+        assert!(s.bold && s.italic && s.strike && !s.dim);
+        assert_eq!(s.underline, None);
+        assert!(Style::of(Flags::DIM).dim);
+        for (flag, kind) in [
+            (Flags::UNDERLINE, Underline::Single),
+            (Flags::DOUBLE_UNDERLINE, Underline::Double),
+            (Flags::UNDERCURL, Underline::Curl),
+            (Flags::DOTTED_UNDERLINE, Underline::Dotted),
+            (Flags::DASHED_UNDERLINE, Underline::Dashed),
+        ] {
+            assert_eq!(Style::of(flag).underline, Some(kind));
+        }
+        // Inverse and hidden are colors, not style: runs with and without them still join by color.
+        assert_eq!(Style::of(Flags::INVERSE | Flags::HIDDEN), Style::default());
+    }
+
+    #[test]
+    fn decorations_are_lines_over_the_cells_of_the_run() {
+        let at = egui::pos2(10.0, 100.0);
+        let cell = egui::vec2(8.0, 16.0);
+        let lines = |style: Style, cells: usize| decoration_lines(style, at, cell, cells);
+        assert!(lines(Style::default(), 5).is_empty());
+        let under = Style {
+            underline: Some(Underline::Single),
+            ..Style::default()
+        };
+        let l = lines(under, 5);
+        assert_eq!(l.len(), 1);
+        // One line over the 5 cells, near the bottom of the row.
+        assert_eq!((l[0][0].x, l[0][1].x), (10.0, 50.0));
+        assert!(l[0][0].y > 100.0 + 12.0 && l[0][0].y < 116.0, "{l:?}");
+        let double = Style {
+            underline: Some(Underline::Double),
+            ..Style::default()
+        };
+        assert_eq!(lines(double, 5).len(), 2);
+        let strike = Style {
+            strike: true,
+            ..Style::default()
+        };
+        let l = lines(strike, 3);
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0][0].y, 108.0, "through the middle of the row");
+        // Curly, dotted and dashed are made of several short segments, still inside the run.
+        for kind in [Underline::Curl, Underline::Dotted, Underline::Dashed] {
+            let style = Style {
+                underline: Some(kind),
+                ..Style::default()
+            };
+            let l = lines(style, 4);
+            assert!(l.len() >= 4, "{kind:?}: {} segments", l.len());
+            assert!(
+                l.iter().flatten().all(|p| p.x >= 10.0 && p.x <= 42.0),
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn runs_join_only_with_the_same_style() {
+        let red = Color32::RED;
+        let mut run = Run {
+            fg: red,
+            cells: 2,
+            ..Run::default()
+        };
+        assert!(run.joins(0, 2, red, None, Style::default()));
+        let bold = Style {
+            bold: true,
+            ..Style::default()
+        };
+        assert!(!run.joins(0, 2, red, None, bold));
+        run.style = bold;
+        assert!(run.joins(0, 2, red, None, bold));
     }
 
     #[test]
