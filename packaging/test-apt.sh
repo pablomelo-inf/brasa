@@ -70,6 +70,36 @@ cp "$work/debs/other_1.0.0_amd64.deb" "$work/debs/brasa_9.9.9_amd64.deb"
 "$REPO/packaging/apt.sh" "$work/debs" "$work/x" "$key" >/dev/null 2>&1 && fail "another package named like brasa was accepted" || ok "a file that is not the brasa package is refused"
 rm -f "$work/debs/brasa_9.9.9_amd64.deb"
 
+# --- the files the .deb carries (packaging/apt-stage.sh) ---
+stagedir() { rm -rf "$work/stage"; mkdir -p "$work/stage/DEBIAN"; }
+stagedir
+env -u BRASA_APT_KEYRING BRASA_APT_KEYRING="$work/none.gpg" "$REPO/packaging/apt-stage.sh" "$work/stage" >/dev/null 2>&1
+{ [ ! -e "$work/stage/etc" ] && [ ! -e "$work/stage/usr" ] && [ ! -e "$work/stage/DEBIAN/conffiles" ]; } \
+  && ok "without a key file the package gets nothing (it builds as before)" || fail "files staged with no key"
+BRASA_APT_KEYRING="$repo/brasa-archive-keyring.gpg" "$REPO/packaging/apt-stage.sh" "$work/stage" >/dev/null 2>&1 && ok "a public key file is staged" || fail "staging the public key failed"
+[ "$(stat -c %a "$work/stage/usr/share/keyrings/brasa-archive-keyring.gpg")" = 644 ] && [ "$(stat -c %a "$work/stage/etc/apt/sources.list.d/brasa.sources")" = 644 ] \
+  && cmp -s "$work/stage/usr/share/keyrings/brasa-archive-keyring.gpg" "$repo/brasa-archive-keyring.gpg" && ok "the key and the sources file are staged, 644" || fail "staged files wrong"
+[ "$(cat "$work/stage/DEBIAN/conffiles")" = /etc/apt/sources.list.d/brasa.sources ] && ok "the sources file is a conffile (a change or a deletion by the user is kept)" || fail "conffiles: $(cat "$work/stage/DEBIAN/conffiles" 2>/dev/null)"
+src=$work/stage/etc/apt/sources.list.d/brasa.sources
+grep -q '^Signed-By: /usr/share/keyrings/brasa-archive-keyring.gpg$' "$src" && grep -q '^URIs: https://' "$src" && ! grep -rqi 'apt-key\|trusted.gpg\|trusted=yes' "$src" \
+  && ok "the key is trusted for this repository only (Signed-By, https, no trusted=yes)" || fail "sources file: $(cat "$src")"
+# A private key must never be packaged, nor a keyring of several keys.
+secret=$work/secret.gpg
+gpg --batch --export-secret-keys "$key" > "$secret"
+stagedir; BRASA_APT_KEYRING="$secret" "$REPO/packaging/apt-stage.sh" "$work/stage" >/dev/null 2>&1 \
+  && fail "a keyring with a SECRET key was accepted" || ok "a keyring holding secret key material is refused"
+cat "$repo/brasa-archive-keyring.gpg" "$work/other.gpg" > "$work/two.gpg"
+stagedir; BRASA_APT_KEYRING="$work/two.gpg" "$REPO/packaging/apt-stage.sh" "$work/stage" >/dev/null 2>&1 \
+  && fail "a keyring of two keys was accepted" || ok "a keyring of more than one key is refused"
+echo "not a keyring" > "$work/junk.gpg"
+stagedir; BRASA_APT_KEYRING="$work/junk.gpg" "$REPO/packaging/apt-stage.sh" "$work/stage" >/dev/null 2>&1 \
+  && fail "junk was accepted as a keyring" || ok "a file that is not a keyring is refused"
+# A tiny package with those files, installed in the containers below.
+stagedir
+BRASA_APT_KEYRING="$repo/brasa-archive-keyring.gpg" "$REPO/packaging/apt-stage.sh" "$work/stage" >/dev/null 2>&1
+printf 'Package: brasa-aptfiles\nVersion: 1\nArchitecture: all\nMaintainer: test <test@example.invalid>\nDescription: the files of the apt repository\n' > "$work/stage/DEBIAN/control"
+dpkg-deb --root-owner-group --build "$work/stage" "$work/aptfiles.deb" >/dev/null
+
 # --- apt, in clean Ubuntu containers ---
 read -r -d '' script <<'INNER' || true
 set -u
@@ -92,6 +122,25 @@ apt-get install -y -qq brasa=1.2.0 >/tmp/in.log 2>&1 && [ "$(cat /usr/share/bras
 apt-get upgrade -y -qq >/tmp/upg.log 2>&1; [ "$(cat /usr/share/brasa/version)" = 1.4.0 ] && ok "apt upgrade brings the newest" || fail "upgrade left $(cat /usr/share/brasa/version)"
 apt-get remove -y -qq brasa >/dev/null 2>&1; [ ! -e /usr/share/brasa ] && ok "apt remove removes it" || fail "left behind"
 
+# The package's own files: installed, a user's change survives removal, purge takes everything.
+dpkg -i /aptfiles.deb >/dev/null 2>&1; [ -f /etc/apt/sources.list.d/brasa.sources ] && [ -f /usr/share/keyrings/brasa-archive-keyring.gpg ] \
+  && ok "installing the package adds the sources file and the key" || fail "package files missing"
+echo "# changed by the user" >> /etc/apt/sources.list.d/brasa.sources
+dpkg -r brasa-aptfiles >/dev/null 2>&1
+{ [ -f /etc/apt/sources.list.d/brasa.sources ] && [ ! -e /usr/share/keyrings/brasa-archive-keyring.gpg ]; } \
+  && ok "removing it removes the key but keeps the sources file the user changed" || fail "remove left the wrong files"
+dpkg -P brasa-aptfiles >/dev/null 2>&1
+[ ! -e /etc/apt/sources.list.d/brasa.sources ] && ok "purging removes the sources file too" || fail "purge left the sources file"
+# The repository under test again: the key and the sources the way the tests above wrote them.
+rm -rf /etc/apt/sources.list.d/*
+cp /repo/brasa-archive-keyring.gpg /usr/share/keyrings/brasa-archive-keyring.gpg
+cat > /etc/apt/sources.list.d/brasa.sources <<SRC
+Types: deb
+URIs: file:///repo
+Suites: stable
+Components: main
+Signed-By: /usr/share/keyrings/brasa-archive-keyring.gpg
+SRC
 # A tampered copy: the index changes under the signature.
 rm -rf /tmp/bad; cp -r /repo /tmp/bad
 echo "# tampered" >> /tmp/bad/dists/stable/main/binary-amd64/Packages
@@ -120,6 +169,6 @@ for ubuntu in ${UBUNTU:-22.04 24.04}; do
   image=$(sed -n "s/^FROM \(ubuntu:$ubuntu@sha256:[0-9a-f]*\) AS.*/\1/p" "$REPO/tests/Dockerfile")
   [ -n "$image" ] || { echo "No pinned ubuntu:$ubuntu image in tests/Dockerfile." >&2; exit 1; }
   echo "== Ubuntu $ubuntu: apt uses the repository =="
-  docker run --rm -v "$repo:/repo:ro" -v "$work/other.gpg:/other.gpg:ro" "$image" bash -c "$script" || status=1
+  docker run --rm -v "$repo:/repo:ro" -v "$work/other.gpg:/other.gpg:ro" -v "$work/aptfiles.deb:/aptfiles.deb:ro" "$image" bash -c "$script" || status=1
 done
 [ "$fails" = 0 ] && [ "$status" = 0 ]

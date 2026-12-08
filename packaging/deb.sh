@@ -146,6 +146,9 @@ yet it opens on a setup assistant. Usually started from the applications menu or
 .BR tmux (1)
 MAN
 
+# The APT repository's key and sources, when the repository's key is in the tree (otherwise nothing is added).
+"$REPO/packaging/apt-stage.sh" "$stage"
+
 # Modes: folders 755, files 644 (755 where they were executable); owner root (dpkg-deb --root-owner-group).
 find "$stage" -type d -exec chmod 755 {} +
 find "$stage" -type f ! -perm -u+x -exec chmod 644 {} +
@@ -153,7 +156,9 @@ find "$stage" -type f -perm -u+x -exec chmod 755 {} +
 # Every file dated at the commit being built.
 find "$stage" -exec touch -h -d "@$epoch" {} +
 
-(cd "$stage" && find usr -type f -exec md5sum {} + | sort -k2) > "$stage/DEBIAN/md5sums"
+dirs=(usr)
+[ -d "$stage/etc" ] && dirs+=(etc)
+(cd "$stage" && find "${dirs[@]}" -type f -exec md5sum {} + | sort -k2) > "$stage/DEBIAN/md5sums"
 cat > "$stage/DEBIAN/control" <<CONTROL
 Package: brasa
 Version: $version

@@ -1,0 +1,8 @@
+# brasa's APT repository: updates for the package arrive with "apt upgrade".
+# Installed with the package; delete this file (and the key) to stop receiving them. The key is trusted
+# for this repository only (Signed-By), nothing else on the system.
+Types: deb
+URIs: https://pablomelo-inf.github.io/brasa/apt
+Suites: stable
+Components: main
+Signed-By: /usr/share/keyrings/brasa-archive-keyring.gpg
