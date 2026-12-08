@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- brasa: the terminal sends the modified keys the way xterm does, so Ctrl+arrows, Shift+arrows, Alt+arrows, Ctrl+Home/End, Ctrl+Delete, Shift+F-keys and the like reach tmux, bash, vim and readline (word jumps, selections, window moves) instead of plain arrows; Ctrl with `[ \\ ] ^ _ / @` and Ctrl+Backspace now work, and Alt+Backspace deletes a word.
 - Tests and demo scripts end their own throwaway tmux server only through its socket (`tmux -S`), never with a bare `tmux kill-server`: `TMUX_TMPDIR` alone does not isolate it, an inherited `$TMUX` wins and the kill would reach the real server and all its sessions. `make lint` now refuses a `kill-server` without `-S` or `-L` in the test, demo and packaging scripts; `ui/try-assistant.sh` also clears `$TMUX` for itself.
 - The terminal in the brasa window shows a scroll bar on its right edge when the session has history above the screen: the thumb is as long as the screen is of the whole text, sits at the bottom on the live screen and moves up as the wheel scrolls tmux's history. It asks tmux where the screen is (twice a second, and soon after the wheel), so it follows copy mode and the search too. Like the one in VS Code, it is a wider bar that lights up under the pointer: drag the thumb, or click the track to jump there; the wheel works over it too, and the text no longer runs under it.
 
