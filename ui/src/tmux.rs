@@ -1,6 +1,8 @@
 //! Reads sessions straight from tmux and runs every action through the `tm` engine (bin/tm),
 //! so the rules live in one place: the window only shows them.
 
+use crate::attention::Seen;
+use std::collections::HashMap;
 use std::env;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -78,6 +80,49 @@ pub fn list() -> Vec<Session> {
     }
 }
 
+/// Per window: when it last printed, its bell flag, whether it is the active one, its program, the session.
+const WINDOW_FORMAT: &str = "#{window_activity}\t#{window_bell_flag}\t#{window_active}\t#{pane_current_command}\t#{session_name}";
+
+/// What attention needs of each session, its windows folded: the latest activity, a bell in any, and the
+/// program of the active window.
+pub fn parse_windows(out: &str) -> HashMap<String, Seen> {
+    let mut seen: HashMap<String, Seen> = HashMap::new();
+    for line in out.lines() {
+        let mut f = line.splitn(5, '\t');
+        let (Some(activity), Some(bell), Some(active), Some(command), Some(name)) =
+            (f.next(), f.next(), f.next(), f.next(), f.next())
+        else {
+            continue;
+        };
+        let Ok(activity) = activity.parse::<u64>() else {
+            continue;
+        };
+        let (bell, active) = (bell == "1", active == "1");
+        let entry = seen.entry(name.to_string()).or_insert_with(|| Seen {
+            activity: 0,
+            bell: false,
+            command: command.to_string(),
+        });
+        entry.activity = entry.activity.max(activity);
+        entry.bell |= bell;
+        if active {
+            entry.command = command.to_string();
+        }
+    }
+    seen
+}
+
+/// Every session's windows as attention reads them; empty when no tmux server is running.
+pub fn windows() -> HashMap<String, Seen> {
+    match tmux()
+        .args(["list-windows", "-a", "-F", WINDOW_FORMAT])
+        .output()
+    {
+        Ok(o) if o.status.success() => parse_windows(&String::from_utf8_lossy(&o.stdout)),
+        _ => HashMap::new(),
+    }
+}
+
 /// Text on screen in the session's active pane. "=NAME:" is an exact match, never a prefix.
 pub fn preview(name: &str) -> String {
     match tmux()
@@ -145,6 +190,25 @@ pub fn run_tm(args: &[String]) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folds_the_windows_of_a_session_into_what_attention_needs() {
+        // activity, bell, active window, command, session (name last: it may hold a tab)
+        let out = "100\t0\t0\tvim\tbook\n\
+                   250\t1\t1\tbash\tbook\n\
+                   90\t0\t1\tclaude\tapi\n\
+                   5\t0\t1\tsh\twith\ttab\n";
+        let w = parse_windows(out);
+        assert_eq!(w.len(), 3);
+        let book = &w["book"];
+        assert_eq!(book.activity, 250, "the latest of its windows");
+        assert!(book.bell, "a bell in any window");
+        assert_eq!(book.command, "bash", "the active window's program");
+        assert_eq!(w["api"].command, "claude");
+        assert_eq!(w["with\ttab"].activity, 5);
+        assert!(parse_windows("").is_empty());
+        assert!(parse_windows("junk\n1\n").is_empty());
+    }
 
     #[test]
     fn parses_tmux_output() {

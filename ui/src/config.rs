@@ -16,28 +16,56 @@ pub fn parse_language(content: &str) -> Option<String> {
     valid_language(code).then(|| code.to_string())
 }
 
-/// ${XDG_CONFIG_HOME}/brasa/language, or ~/.config/brasa/language; none without either.
-pub fn language_path(xdg_config: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
+/// ${XDG_CONFIG_HOME}/brasa/NAME, or ~/.config/brasa/NAME; none without either.
+pub fn config_path(xdg_config: Option<&str>, home: Option<&str>, name: &str) -> Option<PathBuf> {
     let base = match xdg_config.filter(|x| x.starts_with('/')) {
         Some(x) => PathBuf::from(x),
         None => PathBuf::from(home.filter(|h| !h.is_empty())?).join(".config"),
     };
-    Some(base.join("brasa/language"))
+    Some(base.join("brasa").join(name))
+}
+
+/// The file with the saved language.
+pub fn language_path(xdg_config: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
+    config_path(xdg_config, home, "language")
 }
 
 pub fn read_language(path: &Path) -> Option<String> {
     parse_language(&std::fs::read_to_string(path).ok()?)
 }
 
-/// Writes the code atomically (a temporary file, then a rename), creating the folder.
+/// Writes the code atomically, creating the folder.
 pub fn write_language(path: &Path, code: &str) -> Result<(), String> {
     if !valid_language(code) {
         return Err(format!("not a language code: {code:?}"));
     }
-    let dir = path.parent().ok_or("no folder for the language file")?;
+    write_atomic(path, &format!("{code}\n"))
+}
+
+/// "on" or "off", as a switch file holds it; anything else is no answer.
+pub fn parse_switch(content: &str) -> Option<bool> {
+    match content.trim() {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// The switch saved in PATH; none when there is no file or it holds something else (the default holds).
+pub fn read_switch(path: &Path) -> Option<bool> {
+    parse_switch(&std::fs::read_to_string(path).ok()?)
+}
+
+pub fn write_switch(path: &Path, on: bool) -> Result<(), String> {
+    write_atomic(path, if on { "on\n" } else { "off\n" })
+}
+
+/// A temporary file, then a rename: a file is never seen half written. Creates the folder.
+fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
+    let dir = path.parent().ok_or("no folder for the file")?;
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let tmp = dir.join(format!(".language.{}", std::process::id()));
-    std::fs::write(&tmp, format!("{code}\n"))
+    let tmp = dir.join(format!(".brasa.{}", std::process::id()));
+    std::fs::write(&tmp, content)
         .and_then(|()| std::fs::rename(&tmp, path))
         .map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
@@ -48,6 +76,37 @@ pub fn write_language(path: &Path, code: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_switch_is_on_or_off_and_nothing_else() {
+        assert_eq!(parse_switch("on\n"), Some(true));
+        assert_eq!(parse_switch(" off "), Some(false));
+        for bad in ["", "yes", "1", "ON", "on off", "../"] {
+            assert_eq!(parse_switch(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_switch_is_kept_in_its_file() {
+        let dir = std::env::temp_dir().join(format!("brasa-switch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("brasa/notifications");
+        assert_eq!(read_switch(&file), None, "no file yet");
+        write_switch(&file, false).unwrap();
+        assert_eq!(read_switch(&file), Some(false));
+        write_switch(&file, true).unwrap();
+        assert_eq!(read_switch(&file), Some(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_config_file_is_under_brasa() {
+        let p = config_path(Some("/x/conf"), Some("/h"), "attention");
+        assert_eq!(p, Some(PathBuf::from("/x/conf/brasa/attention")));
+        let p = config_path(None, Some("/h"), "notifications");
+        assert_eq!(p, Some(PathBuf::from("/h/.config/brasa/notifications")));
+        assert_eq!(config_path(None, None, "attention"), None);
+    }
 
     #[test]
     fn only_two_lowercase_letters_are_a_language() {

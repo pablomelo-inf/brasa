@@ -1,6 +1,7 @@
 //! The brasa window. `BrasaApp::ui` draws it; eframe shows it on screen and the tests drive the same
 //! code with egui_kittest, through a fake engine.
 
+use crate::attention::{self, Config as AttentionConfig, Reason, Track};
 use crate::config;
 use crate::engine::{Action, Engine};
 use crate::i18n::{Lang, Texts, fill};
@@ -9,6 +10,7 @@ use crate::terminal::{Search, Terminal};
 use crate::tmux::Session;
 use crate::wizard::{Assistant, Page, Progress};
 use eframe::egui::{self, Color32, Key, RichText};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -53,6 +55,10 @@ pub fn theme(ctx: &egui::Context) {
 pub struct Options {
     /// Where the language choice is kept; none: asked every time, not saved.
     pub lang_file: Option<PathBuf>,
+    /// The user's attention settings (quiet time, extra questions); none: the defaults.
+    pub attention_file: Option<PathBuf>,
+    /// Where the desktop-notifications switch is kept ("on"/"off"); none: on, not saved.
+    pub notify_file: Option<PathBuf>,
     /// The system locale (LANG), for the language until the user picks one.
     pub locale: String,
     /// Expands "~" in the folder of a new session.
@@ -94,6 +100,18 @@ pub struct BrasaApp {
     filter: String,
     preview: String,
     last_save: Option<u64>,
+    /// What the window remembers of each session between polls: which ones wait for the user.
+    tracks: HashMap<String, Track>,
+    attention: AttentionConfig,
+    /// The order of the list (the rules', held still while the mouse is over it).
+    list_order: Vec<String>,
+    list_hovered: bool,
+    /// The window has the keyboard focus: the selected session is then being looked at.
+    focused: bool,
+    /// How many wait, as the window title last said.
+    titled: usize,
+    /// Tell the desktop when a session waits and the window is behind.
+    notify: bool,
     status: Status,
     dialog: Option<Dialog>,
     /// Put the keyboard in the dialog's first field (or the filter) on the next frame.
@@ -151,6 +169,17 @@ impl BrasaApp {
         let (done_tx, done_rx) = channel();
         let (step_tx, step_rx) = channel();
         let now = Instant::now();
+        let notify = opts
+            .notify_file
+            .as_deref()
+            .and_then(config::read_switch)
+            .unwrap_or(true);
+        let attention = opts
+            .attention_file
+            .as_ref()
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .map(|text| attention::parse_config(&text))
+            .unwrap_or_default();
         let mut app = BrasaApp {
             engine,
             opts,
@@ -160,6 +189,13 @@ impl BrasaApp {
             filter: String::new(),
             preview: String::new(),
             last_save: None,
+            tracks: HashMap::new(),
+            attention,
+            list_order: Vec::new(),
+            list_hovered: false,
+            focused: true,
+            titled: 0,
+            notify,
             status: Status {
                 text: lang.texts().hint.to_string(),
                 error: false,
@@ -193,8 +229,67 @@ impl BrasaApp {
         self.lang.texts()
     }
 
+    /// The sessions the list shows: the filter's matches, in the list's order.
     fn shown(&self) -> Vec<&Session> {
-        logic::filter(&self.sessions, &self.filter)
+        let f = self.filter.to_lowercase();
+        self.list_order
+            .iter()
+            .filter_map(|n| self.sessions.iter().find(|s| &s.name == n))
+            .filter(|s| logic::matches(s, &f))
+            .collect()
+    }
+
+    /// Puts what waits for the user first (the mouse over the list holds the order still).
+    fn reorder(&mut self) {
+        let wanted = attention::order(&self.sessions, &self.tracks);
+        self.list_order = attention::stable_order(&self.list_order, &wanted, self.list_hovered);
+    }
+
+    /// One look at every session: which wait for the user. The one on screen, in the focused window, does not.
+    fn watch(&mut self) {
+        let seen = self.engine.windows();
+        let now = self.engine.now();
+        let looking = if self.focused {
+            self.selected.clone()
+        } else {
+            None
+        };
+        let mut tracks = std::mem::take(&mut self.tracks);
+        tracks.retain(|name, _| self.sessions.iter().any(|s| &s.name == name));
+        for s in &self.sessions {
+            let Some(now_seen) = seen.get(&s.name) else {
+                continue;
+            };
+            let t = attention::step(
+                tracks.remove(&s.name),
+                now_seen,
+                looking.as_deref() == Some(s.name.as_str()),
+                now,
+                &self.attention,
+                || self.engine.preview(&s.name),
+            );
+            tracks.insert(s.name.clone(), t);
+        }
+        self.tracks = tracks;
+        let news = attention::notifications(&mut self.tracks, self.focused);
+        if self.notify && !news.is_empty() {
+            let t = self.t();
+            let body = match news.as_slice() {
+                [(name, reason)] => format!("{name}: {}", reason_text(t, *reason)),
+                many => t.count(many.len(), t.need_attention_one, t.need_attention_many),
+            };
+            self.engine.notify("brasa", &body);
+        }
+        self.reorder();
+    }
+
+    fn toggle_notifications(&mut self) {
+        self.notify = !self.notify;
+        if let Some(file) = &self.opts.notify_file
+            && let Err(e) = config::write_switch(file, self.notify)
+        {
+            self.say(e, true);
+        }
     }
 
     fn current(&self) -> Option<&Session> {
@@ -211,6 +306,7 @@ impl BrasaApp {
             s.clients = s.clients.saturating_sub(1);
         }
         self.last_save = self.engine.last_save();
+        self.watch();
         self.selected = logic::keep_selection(&self.shown(), self.selected.as_deref());
         self.refreshed = Instant::now();
         self.load_preview();
@@ -269,6 +365,9 @@ impl BrasaApp {
     fn select(&mut self, name: Option<String>) {
         if name.is_none() || name == self.selected {
             return;
+        }
+        if let Some(t) = name.as_ref().and_then(|n| self.tracks.get_mut(n)) {
+            attention::acknowledge(t);
         }
         self.selected = name;
         self.load_preview();
@@ -396,6 +495,20 @@ impl BrasaApp {
 
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        // The selected session is looked at only while the window has the keyboard.
+        self.focused = ctx.input(|i| i.focused);
+        self.reorder();
+        // The title carries how many wait, so the taskbar shows it with the window in the background.
+        let waiting = attention::count(&self.tracks);
+        if waiting != self.titled {
+            self.titled = waiting;
+            let title = if waiting > 0 {
+                format!("({waiting}) brasa")
+            } else {
+                "brasa".to_string()
+            };
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
         // Opened from a terminal, GNOME puts a new window behind it and ignores a focus request it
         // saw no click for. It does keep a window that was "always on top" for a frame raised.
         match self.frames {
@@ -608,6 +721,14 @@ impl BrasaApp {
                     self.run(Action::Save, ctx);
                 }
                 ui.separator();
+                // "On" is the filled look of a selected button (the fonts have no check mark).
+                if ui
+                    .add(egui::Button::selectable(self.notify, t.m_notifications))
+                    .clicked()
+                {
+                    self.toggle_notifications();
+                }
+                ui.separator();
                 if item(ui, t.quit, "", true).clicked() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -675,6 +796,11 @@ impl BrasaApp {
             );
             ui.label(RichText::new(fill(t.in_use_n, c.live)).color(color::LIVE));
             ui.label(RichText::new(t.count(c.free, t.free_one, t.free_many)).color(color::MUTED));
+            let waiting = attention::count(&self.tracks);
+            if waiting > 0 {
+                let text = t.count(waiting, t.need_attention_one, t.need_attention_many);
+                ui.label(RichText::new(text).color(color::EMBER).strong());
+            }
             ui.label(RichText::new(self.saved_label()).color(color::MUTED));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button(t.save).clicked() {
@@ -751,11 +877,17 @@ impl BrasaApp {
             .show(ui, |ui| {
                 for s in &shown {
                     let selected = self.selected.as_deref() == Some(s.name.as_str());
-                    if session_row(ui, s, selected).clicked() {
+                    let why = self
+                        .tracks
+                        .get(&s.name)
+                        .and_then(|t| t.attention)
+                        .map(|a| a.reason);
+                    if session_row(ui, s, selected, why.map(|r| reason_text(t, r))).clicked() {
                         clicked = Some(s.name.clone());
                     }
                 }
             });
+        self.list_hovered = ui.rect_contains_pointer(ui.max_rect());
         self.select(clicked);
     }
 
@@ -1296,9 +1428,24 @@ fn list_icon(ui: &mut egui::Ui, label: &str, open: bool) -> egui::Response {
     resp
 }
 
+/// The badge's word for why a session waits.
+fn reason_text(t: &Texts, r: Reason) -> &'static str {
+    match r {
+        Reason::Asking => t.why_asking,
+        Reason::Bell => t.why_bell,
+        Reason::Done => t.why_done,
+        Reason::Quiet => t.why_quiet,
+    }
+}
+
 /// One session in the list: the dot (in use / free), the name, the folder and the windows.
 /// Its accessible name is the session name, so it is found by name (and read by screen readers).
-fn session_row(ui: &mut egui::Ui, s: &Session, selected: bool) -> egui::Response {
+fn session_row(
+    ui: &mut egui::Ui,
+    s: &Session,
+    selected: bool,
+    waiting: Option<&str>,
+) -> egui::Response {
     let (rect, resp) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 46.0), egui::Sense::click());
     resp.widget_info(|| {
@@ -1314,6 +1461,21 @@ fn session_row(ui: &mut egui::Ui, s: &Session, selected: bool) -> egui::Response
         );
     } else if resp.hovered() {
         p.rect_filled(rect, 6.0, color::RAISED);
+    }
+    if let Some(why) = waiting {
+        // A session that waits for the user: the ember edge, and why.
+        p.rect_filled(
+            egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())),
+            0.0,
+            color::EMBER,
+        );
+        p.text(
+            egui::pos2(rect.right() - 10.0, rect.top() + 6.0),
+            egui::Align2::RIGHT_TOP,
+            why,
+            egui::FontId::proportional(11.0),
+            color::EMBER,
+        );
     }
     let state = if s.attached() {
         color::LIVE
@@ -1356,6 +1518,7 @@ fn session_row(ui: &mut egui::Ui, s: &Session, selected: bool) -> egui::Response
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::attention::Seen;
     use egui::{Key, Modifiers};
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
@@ -1368,6 +1531,11 @@ mod tests {
         configured: bool,
         /// A tm command that fails, with its error.
         fail_on: Mutex<Option<(&'static str, &'static str)>>,
+        /// What tmux says about each session's windows, and the clock.
+        windows: Mutex<HashMap<String, Seen>>,
+        now: Mutex<u64>,
+        /// The desktop notifications shown: (title, body).
+        notices: Mutex<Vec<(String, String)>>,
     }
 
     impl Engine for Fake {
@@ -1382,6 +1550,18 @@ mod tests {
         }
         fn configured(&self) -> bool {
             self.configured
+        }
+        fn windows(&self) -> HashMap<String, Seen> {
+            self.windows.lock().unwrap().clone()
+        }
+        fn now(&self) -> u64 {
+            *self.now.lock().unwrap()
+        }
+        fn notify(&self, title: &str, body: &str) {
+            self.notices
+                .lock()
+                .unwrap()
+                .push((title.into(), body.into()));
         }
         fn terminal(&self, _: &str, _: &egui::Context) -> Option<Terminal> {
             None
@@ -1418,6 +1598,9 @@ mod tests {
             reply: Mutex::new(Ok("done".into())),
             configured: true,
             fail_on: Mutex::new(None),
+            windows: Mutex::new(HashMap::new()),
+            now: Mutex::new(1000),
+            notices: Mutex::new(Vec::new()),
         })
     }
 
@@ -1453,6 +1636,8 @@ mod tests {
         let app = BrasaApp::new(
             engine,
             Options {
+                attention_file: lang_file.parent().map(|d| d.join("attention")),
+                notify_file: lang_file.parent().map(|d| d.join("notifications")),
                 lang_file: Some(lang_file),
                 locale: "en_US.UTF-8".into(),
                 home: "/home/u".into(),
@@ -1473,6 +1658,193 @@ mod tests {
 
     fn calls(f: &Fake) -> Vec<Vec<String>> {
         f.calls.lock().unwrap().clone()
+    }
+
+    /// What tmux says about NAME's windows now.
+    fn see(f: &Fake, name: &str, activity: u64, bell: bool) {
+        f.windows.lock().unwrap().insert(
+            name.into(),
+            Seen {
+                activity,
+                bell,
+                command: "bash".into(),
+            },
+        );
+    }
+
+    /// The clock moves to NOW and the window polls tmux, as it does every two seconds.
+    fn tick(h: &mut Harness<'static, BrasaApp>, f: &Fake, now: u64) {
+        *f.now.lock().unwrap() = now;
+        h.state_mut().refresh();
+        h.run();
+    }
+
+    fn listed(h: &Harness<'static, BrasaApp>) -> Vec<String> {
+        h.state().shown().iter().map(|s| s.name.clone()).collect()
+    }
+
+    /// Three sessions seen once (the window opens), none waiting.
+    fn watched(test: &str) -> (Arc<Fake>, Harness<'static, BrasaApp>) {
+        let f = fake(&["a", "b", "c"]);
+        for n in ["a", "b", "c"] {
+            see(&f, n, 100, false);
+        }
+        let h = english(test, f.clone());
+        (f, h)
+    }
+
+    #[test]
+    fn a_session_that_printed_and_went_quiet_comes_to_the_top() {
+        let (f, mut h) = watched("attention-top");
+        assert_eq!(listed(&h), ["a", "b", "c"]);
+        assert!(h.query_by_label_contains("need attention").is_none());
+        see(&f, "c", 1005, false);
+        tick(&mut h, &f, 1006);
+        assert_eq!(listed(&h), ["a", "b", "c"], "it just printed");
+        tick(&mut h, &f, 1020);
+        assert_eq!(listed(&h), ["c", "a", "b"]);
+        h.get_by_label_contains("1 needs attention");
+    }
+
+    #[test]
+    fn a_bell_comes_to_the_top_and_the_header_counts_them() {
+        let (f, mut h) = watched("attention-bell");
+        see(&f, "b", 1001, true);
+        see(&f, "c", 1001, true);
+        tick(&mut h, &f, 1002);
+        assert_eq!(listed(&h)[2], "a", "the two that rang first");
+        h.get_by_label_contains("2 need attention");
+    }
+
+    #[test]
+    fn clicking_a_session_that_waits_ends_its_wait() {
+        let (f, mut h) = watched("attention-click");
+        see(&f, "b", 1001, true);
+        tick(&mut h, &f, 1002);
+        h.get_by_label_contains("1 needs attention");
+        h.get_by_label("b").click();
+        h.run();
+        assert!(h.query_by_label_contains("need attention").is_none());
+    }
+
+    #[test]
+    fn the_session_on_screen_never_waits() {
+        // "a" is the selected one, in the focused window: the person is looking at it.
+        let (f, mut h) = watched("attention-looking");
+        see(&f, "a", 1005, true);
+        tick(&mut h, &f, 1006);
+        tick(&mut h, &f, 1060);
+        assert!(h.query_by_label_contains("need attention").is_none());
+        assert_eq!(listed(&h), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn the_users_quiet_time_is_read_from_the_attention_file() {
+        let lang = lang_file("attention-config", Some("en"));
+        std::fs::write(lang.parent().unwrap().join("attention"), "quiet=30\n").unwrap();
+        let f = fake(&["a", "b"]);
+        for n in ["a", "b"] {
+            see(&f, n, 100, false);
+        }
+        let mut h = window(f.clone(), lang, None);
+        see(&f, "b", 1005, false);
+        tick(&mut h, &f, 1006);
+        tick(&mut h, &f, 1025);
+        assert!(
+            h.query_by_label_contains("need attention").is_none(),
+            "20 s of 30"
+        );
+        tick(&mut h, &f, 1040);
+        h.get_by_label_contains("1 needs attention");
+    }
+
+    fn notices(f: &Fake) -> Vec<(String, String)> {
+        f.notices.lock().unwrap().clone()
+    }
+
+    /// The window loses the keyboard focus (another window in front).
+    fn behind(h: &mut Harness<'static, BrasaApp>) {
+        h.event(egui::Event::WindowFocused(false));
+        h.input_mut().focused = false;
+        h.run();
+    }
+
+    #[test]
+    fn a_wait_notifies_the_desktop_when_the_window_is_behind() {
+        let (f, mut h) = watched("notify-behind");
+        behind(&mut h);
+        see(&f, "b", 1001, true);
+        tick(&mut h, &f, 1002);
+        assert_eq!(notices(&f), [("brasa".to_string(), "b: bell".to_string())]);
+        tick(&mut h, &f, 1004);
+        assert_eq!(notices(&f).len(), 1, "once per wait");
+    }
+
+    #[test]
+    fn nothing_notifies_while_the_window_is_in_front() {
+        let (f, mut h) = watched("notify-front");
+        see(&f, "b", 1001, true);
+        tick(&mut h, &f, 1002);
+        h.get_by_label_contains("1 needs attention");
+        assert!(notices(&f).is_empty());
+    }
+
+    #[test]
+    fn several_waits_at_once_are_one_notification() {
+        let (f, mut h) = watched("notify-many");
+        behind(&mut h);
+        see(&f, "b", 1001, true);
+        see(&f, "c", 1001, true);
+        tick(&mut h, &f, 1002);
+        assert_eq!(
+            notices(&f),
+            [("brasa".to_string(), "2 need attention".to_string())]
+        );
+    }
+
+    #[test]
+    fn notifications_are_turned_off_in_the_file_menu_and_stay_off() {
+        let lang = lang_file("notify-off", Some("en"));
+        let f = fake(&["a", "b"]);
+        for n in ["a", "b"] {
+            see(&f, n, 100, false);
+        }
+        let mut h = window(f.clone(), lang.clone(), None);
+        menu(&mut h, "File", "Notifications");
+        let saved = std::fs::read_to_string(lang.parent().unwrap().join("notifications")).unwrap();
+        assert_eq!(saved.trim(), "off");
+        behind(&mut h);
+        see(&f, "b", 1001, true);
+        tick(&mut h, &f, 1002);
+        h.get_by_label_contains("1 needs attention");
+        assert!(notices(&f).is_empty(), "the list still shows it");
+        // A new window reads the choice back.
+        let g = fake(&["a", "b"]);
+        for n in ["a", "b"] {
+            see(&g, n, 100, false);
+        }
+        let mut h = window(g.clone(), lang, None);
+        behind(&mut h);
+        see(&g, "b", 1001, true);
+        tick(&mut h, &g, 1002);
+        assert!(notices(&g).is_empty());
+        // And on again.
+        menu(&mut h, "File", "Notifications");
+        see(&g, "a", 1003, true);
+        tick(&mut h, &g, 1004);
+        assert_eq!(notices(&g).len(), 1);
+    }
+
+    #[test]
+    fn the_attention_texts_in_portuguese() {
+        let f = fake(&["a", "b"]);
+        for n in ["a", "b"] {
+            see(&f, n, 100, false);
+        }
+        let mut h = window(f.clone(), lang_file("attention-pt", Some("pt")), None);
+        see(&f, "b", 1001, true);
+        tick(&mut h, &f, 1002);
+        h.get_by_label_contains("1 precisa de atenção");
     }
 
     #[test]
@@ -1882,6 +2254,8 @@ mod tests {
         let mut app = BrasaApp::new(
             fake(&["api"]),
             Options {
+                attention_file: None,
+                notify_file: None,
                 lang_file: Some(lang),
                 locale: "en_US.UTF-8".into(),
                 home: "/home/u".into(),

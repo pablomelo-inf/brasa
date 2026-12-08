@@ -161,7 +161,7 @@ Architecture: $deb_arch
 Maintainer: $maintainer
 Installed-Size: $(du -sk --exclude=DEBIAN "$stage" | cut -f1)
 Depends: libc6 (>= 2.35), tmux (>= 3.2)
-Recommends: git, libgl1, libegl1, libx11-6, libxcursor1, libxrandr2, libxi6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0
+Recommends: git, libnotify-bin, libgl1, libegl1, libx11-6, libxcursor1, libxrandr2, libxi6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0
 Section: utils
 Priority: optional
 Homepage: https://github.com/pablomelo-inf/brasa
