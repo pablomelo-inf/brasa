@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Two saves in the same second no longer leave `last` pointing to nothing. resurrect names a save by the second, compares a second save in that second with itself, finds it "unchanged" and deletes it, so the next boot restored nothing (and the window said "no save yet"). `tm save` now waits out the second of the previous save, and the boot service stops through `tm save` instead of calling resurrect directly (the unit changes: `tm update`, or `tm boot`, installs it). Covered by a test that saves back to back.
+- Tests no longer see the real `~/.tmux/plugins` when run inside a tmux (`TMUX_PLUGIN_MANAGER_PATH` leaked in), and the `~/.tmux.local.conf` test, which failed about 1 run in 300, has its own tmux socket.
+
 ## 3.1.0
 
 - The release also ships a `.deb` for amd64 and arm64 (`make deb`, tested by `make deb-test`). It holds everything: `brasa` and `tm` in `/usr/bin`, the config, the completions, the menu entry, man pages, and the three plugins on their pinned commits, so `tm setup` downloads nothing. It depends only on `tmux (>= 3.2)` (git is recommended, for TPM's own use): the plugins come as plain folders with a `.brasa-commit` file, so `tm plugins` copies them, checks them and never runs git. `tm update` points to APT. CI builds it and installs it in clean Ubuntu 22.04 and 24.04 containers (setup, plugins from the package, a save, removal), and it passes `lintian --pedantic`.

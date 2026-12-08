@@ -1,6 +1,6 @@
 # User service: starts tmux at login, and tmux-continuum restores the saved sessions.
 # On stop it saves first; systemd then ends the server. Install with: "tm boot".
-# @TMUX@ is replaced by the path of tmux on this machine when "tm boot" installs the unit.
+# @TMUX@ and @TM@ are replaced by the paths of tmux and of tm on this machine when "tm boot" installs the unit.
 # The unnamed session started here is removed by tmux-resurrect once it restores the save.
 #
 # Locale: without a UTF-8 locale tmux prints tabs as "_", and tmux-resurrect (tab-separated)
@@ -9,14 +9,15 @@
 #
 # systemd runs ExecStop also when the server dies by itself (crash, OOM, kill-server). With no server
 # tmux-resurrect writes an empty save and points "last" at it, so the next boot would restore nothing:
-# the save runs only while a server is up, and "last" stays on the previous good save.
+# the save runs only while a server is up, and "last" stays on the previous good save. It goes through
+# "tm save", which also waits out the second of the previous save (resurrect would delete that save).
 [Unit]
 Description=tmux server (sessions restored by tmux-continuum)
 
 [Service]
 Type=forking
 ExecStart=/bin/sh -c 'export LANG="$${LANG:-C.UTF-8}"; exec @TMUX@ new-session -d'
-ExecStop=/bin/sh -c '@TMUX@ has-session 2>/dev/null || exit 0; exec env LC_ALL=C.UTF-8 %h/.tmux/plugins/tmux-resurrect/scripts/save.sh'
+ExecStop=/bin/sh -c '@TMUX@ has-session 2>/dev/null || exit 0; exec @TM@ save'
 
 [Install]
 WantedBy=default.target

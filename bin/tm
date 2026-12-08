@@ -86,7 +86,7 @@ exists() { tmux has-session -t "=$1" 2>/dev/null; }
 sessions() { tmux ls -F '#{session_name}' 2>/dev/null; }
 free_sessions() { tmux ls -F '#{?session_attached,,#{session_name}}' 2>/dev/null | sed '/^$/d'; }
 links_to() { [ -L "$1" ] && [ "$(readlink -f "$1")" = "$(readlink -f "$2")" ]; }
-render_unit() { sed "s|@TMUX@|$(command -v tmux)|" "$REPO/tmux.service"; }
+render_unit() { sed -e "s|@TMUX@|$(command -v tmux)|" -e "s|@TM@|$REPO/bin/tm|" "$REPO/tmux.service"; }
 
 cmd_help() {
   local c name args desc
@@ -351,6 +351,12 @@ need_resurrect() { [ -x "$RESURRECT/scripts/save.sh" ] || die "tmux-resurrect is
 cmd_save() {
   need_tmux; need_resurrect
   tmux has-session 2>/dev/null || die "No sessions running."
+  # resurrect names a save by the second. A save in the second of the one "last" points to gets the same name,
+  # is compared with itself, found "unchanged" and removed: "last" then points to nothing and the next boot
+  # restores nothing. So wait out that second. (The boot service stops through "tm save" for the same reason.)
+  local last
+  last=$(readlink "$SAVES/last" 2>/dev/null)
+  [ "$last" = "tmux_resurrect_$(date +%Y%m%dT%H%M%S).txt" ] && sleep 1
   # Without a UTF-8 locale tmux prints tabs as "_" and resurrect writes an empty save (see tmux.service).
   LC_ALL=C.UTF-8 "$RESURRECT/scripts/save.sh" && echo "Saved in $SAVES"
 }
