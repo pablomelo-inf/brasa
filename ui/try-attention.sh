@@ -38,6 +38,9 @@ session c-asking "sleep 10; printf 'Install 3 packages? [Y/n] '; read answer; ec
 session d-bell "sleep 12; printf '\\a'; echo 'come here'; PS1='\$ ' exec sh"
 session e-finished "echo 'long job'; sleep 14; echo 'job done'; PS1='\$ ' exec sh"
 
+# As in the project's tmux.conf (the window scrolls either way, but this is the usual case).
+tmux set -g mouse on
+
 if [ -n "${BRASA_TRY_NO_WINDOW:-}" ]; then
   sleep 30
   tmux list-windows -a -F '#{session_name} activity=#{window_activity} bell=#{window_bell_flag} cmd=#{pane_current_command}'
