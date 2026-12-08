@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- brasa: the terminal answers the color questions of programs (OSC 4, 10, 11: vim, bat and others pick a light or dark theme from the background, and tmux asks for them) with the window's own colors, and honors a program that changes a color of the palette, the foreground or the background. The search in the window was already marked on screen by tmux; a test now keeps it that way.
+
 ## 3.2.0
 
 - brasa: the bell of a program (`printf '\a'`, a finished build) flashes the terminal's screen briefly (no sound), and an input method (IBus, Fcitx: Chinese, Japanese, Korean, dead keys) works in the terminal: what it is composing is shown at the cursor, its candidate window opens there, and the committed text is typed.
