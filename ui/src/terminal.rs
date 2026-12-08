@@ -631,13 +631,16 @@ impl Terminal {
     /// Draws the screen in all the space left and, once clicked, takes the keyboard (Tab, arrows and
     /// Escape too) and the mouse wheel. LABEL is its name for screen readers.
     pub fn show(&mut self, ui: &mut egui::Ui, label: &str) -> egui::Response {
-        let font = egui::FontId::monospace(13.0);
+        let (rect, resp) =
+            ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+        let over = ui
+            .input(|i| i.pointer.hover_pos())
+            .is_some_and(|p| rect.contains(p));
+        let font = egui::FontId::monospace(zoom_size(ui, resp.has_focus(), over));
         let cell = ui
             .ctx()
             .fonts_mut(|f| egui::vec2(f.glyph_width(&font, 'M'), f.row_height(&font)));
         self.cell = cell;
-        let (rect, resp) =
-            ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Terminal, true, label));
         // The PTY's thread redraws the window when the screen changes.
         self.shared
@@ -1416,6 +1419,81 @@ pub fn position_at(h: &History, rows: u16, top: f32) -> u32 {
     (up * h.size as f32).round() as u32
 }
 
+/// The font size when the program starts, and the range Ctrl+wheel and Ctrl+plus/minus keep it in.
+const FONT_DEFAULT: f32 = 13.0;
+const FONT_MIN: f32 = 8.0;
+const FONT_MAX: f32 = 32.0;
+
+/// What a zoom gesture asks for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Zoom {
+    In,
+    Out,
+    Reset,
+}
+
+/// The size after a gesture, kept inside the range.
+fn zoomed(size: f32, by: Zoom) -> f32 {
+    match by {
+        Zoom::In => (size + 1.0).min(FONT_MAX),
+        Zoom::Out => (size - 1.0).max(FONT_MIN),
+        Zoom::Reset => FONT_DEFAULT,
+    }
+}
+
+/// The zoom a Ctrl key press means: plus (or equals, which is plus without Shift), minus, zero.
+fn zoom_key(key: egui::Key, ctrl: bool) -> Option<Zoom> {
+    if !ctrl {
+        return None;
+    }
+    match key {
+        egui::Key::Plus | egui::Key::Equals => Some(Zoom::In),
+        egui::Key::Minus => Some(Zoom::Out),
+        egui::Key::Num0 => Some(Zoom::Reset),
+        _ => None,
+    }
+}
+
+/// The font size in use, shared by every terminal of the window (kept in egui's memory, not on disk).
+/// Reads and applies the zoom gestures of this frame; they are taken from the input so that neither the
+/// program (Ctrl+minus is a control code) nor egui's own whole-window zoom sees them.
+/// Keys count while the terminal has focus (FOCUSED); the wheel only over it (OVER).
+fn zoom_size(ui: &egui::Ui, focused: bool, over: bool) -> f32 {
+    let id = egui::Id::unique("brasa-terminal-font-size");
+    let mut size = ui
+        .ctx()
+        .data(|d| d.get_temp::<f32>(id))
+        .unwrap_or(FONT_DEFAULT);
+    let mut changes = Vec::new();
+    ui.input_mut(|i| {
+        i.events.retain(|e| {
+            let by = match e {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if focused => zoom_key(*key, modifiers.ctrl || modifiers.command),
+                egui::Event::MouseWheel {
+                    delta, modifiers, ..
+                } if over && (modifiers.ctrl || modifiers.command) && delta.y != 0.0 => {
+                    Some(if delta.y > 0.0 { Zoom::In } else { Zoom::Out })
+                }
+                _ => None,
+            };
+            if let Some(by) = by {
+                changes.push(by);
+            }
+            by.is_none()
+        });
+    });
+    for by in changes {
+        size = zoomed(size, by);
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(id, size));
+    size
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1882,6 +1960,70 @@ mod tests {
             h.step();
         }
         assert_eq!(scrolled(&s), (false, 0), "back at the bottom");
+    }
+
+    #[test]
+    fn zoom_steps_stay_inside_the_range_and_zero_resets() {
+        assert_eq!(zoomed(13.0, Zoom::In), 14.0);
+        assert_eq!(zoomed(13.0, Zoom::Out), 12.0);
+        assert_eq!(zoomed(FONT_MAX, Zoom::In), FONT_MAX);
+        assert_eq!(zoomed(FONT_MIN, Zoom::Out), FONT_MIN);
+        assert_eq!(zoomed(20.0, Zoom::Reset), FONT_DEFAULT);
+        assert_eq!(zoom_key(Key::Plus, true), Some(Zoom::In));
+        assert_eq!(zoom_key(Key::Equals, true), Some(Zoom::In));
+        assert_eq!(zoom_key(Key::Minus, true), Some(Zoom::Out));
+        assert_eq!(zoom_key(Key::Num0, true), Some(Zoom::Reset));
+        assert_eq!(
+            zoom_key(Key::Minus, false),
+            None,
+            "without Ctrl it is a plain key"
+        );
+        assert_eq!(zoom_key(Key::A, true), None);
+    }
+
+    #[test]
+    fn ctrl_wheel_zooms_the_text_and_does_not_scroll() {
+        let s = Server::new("zoom-wheel");
+        s.session("one", "hello-from-one");
+        let mut h = scrolled_window(&s);
+        let before = h.state().cell;
+        let track = track_of(&h);
+        h.hover_at(egui::pos2(track.left() - 100.0, track.center().y));
+        h.step();
+        let mut e = wheel_event(1.0);
+        if let Event::MouseWheel { modifiers, .. } = &mut e {
+            *modifiers = Modifiers::CTRL;
+        }
+        h.event(e);
+        h.step();
+        h.step();
+        assert!(
+            h.state().cell.x > before.x,
+            "bigger cells after Ctrl+wheel up"
+        );
+        assert_eq!(scrolled(&s), (false, 0), "and the history did not move");
+    }
+
+    #[test]
+    fn ctrl_minus_zooms_out_instead_of_reaching_the_program() {
+        let s = Server::new("zoom-key");
+        s.session("one", "hello-from-one");
+        let mut h = scrolled_window(&s);
+        let before = h.state().cell;
+        let track = track_of(&h);
+        let at = egui::pos2(track.left() - 100.0, track.center().y);
+        h.hover_at(at);
+        h.step();
+        h.drag_at(at);
+        h.drop_at(at);
+        h.step();
+        h.key_press_modifiers(Modifiers::CTRL, Key::Minus);
+        h.step();
+        h.step();
+        assert!(
+            h.state().cell.x < before.x,
+            "smaller cells after Ctrl+minus"
+        );
     }
 
     #[test]
