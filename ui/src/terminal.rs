@@ -43,6 +43,10 @@ pub struct Terminal {
     size: (u16, u16),
     /// A cell's size where it was last drawn (for the mouse).
     cell: egui::Vec2,
+    /// What opens a web address (the browser; replaced in tests).
+    opener: Arc<dyn Fn(&str) + Send + Sync>,
+    /// The cells of the address under the pointer while Ctrl is held: drawn underlined.
+    hint: Vec<Point>,
     /// The button held down while the program has the mouse, and the cell the pointer was last reported in.
     held: Option<u8>,
     last_cell: Option<(u32, u32)>,
@@ -106,6 +110,137 @@ const HISTORY_AFTER_WHEEL: Duration = Duration::from_millis(120);
 const BAR: f32 = 12.0;
 /// The shortest the bar's thumb gets, as a fraction of the track, so it can always be seen and hit.
 pub const MIN_THUMB: f32 = 0.06;
+
+/// Whether URL may be handed to the browser: a web address and nothing else (the text comes from the
+/// terminal, so it is not trusted: no other scheme, no spaces or control characters, nothing that
+/// could pass as an option).
+fn openable(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"));
+    rest.is_some_and(|r| !r.is_empty() && !url.chars().any(|c| c.is_whitespace() || c.is_control()))
+}
+
+/// The character ranges of the web addresses in TEXT: from `http://` or `https://` up to a space or a
+/// delimiter, without the punctuation that follows an address in prose.
+fn find_links(text: &str) -> Vec<std::ops::Range<usize>> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let rest: String = chars[i..chars.len().min(i + 8)].iter().collect();
+        let scheme = ["https://", "http://"]
+            .into_iter()
+            .find(|s| rest.starts_with(s))
+            .map(str::len);
+        let Some(scheme) = scheme else {
+            i += 1;
+            continue;
+        };
+        let stop = |c: char| c.is_whitespace() || c.is_control() || "<>\"`{}|\\^".contains(c);
+        let mut end = i + scheme;
+        while end < chars.len() && !stop(chars[end]) {
+            end += 1;
+        }
+        // Trailing punctuation belongs to the sentence; a closing bracket only if it has no opener.
+        while end > i + scheme {
+            let last = chars[end - 1];
+            let opener = match last {
+                ')' => Some('('),
+                ']' => Some('['),
+                '\'' | '.' | ',' | ';' | ':' | '!' | '?' => None,
+                _ => break,
+            };
+            let unbalanced = opener.is_none_or(|o| {
+                let body = &chars[i..end];
+                body.iter().filter(|c| **c == last).count()
+                    > body.iter().filter(|c| **c == o).count()
+            });
+            if !unbalanced {
+                break;
+            }
+            end -= 1;
+        }
+        if end > i + scheme {
+            found.push(i..end);
+        }
+        i = end.max(i + 1);
+    }
+    found
+}
+
+/// The web address under POINT in TERM: the explicit hyperlink of the cell (OSC 8) or an address written in
+/// the text, which may run over several rows when the line was wrapped. None if it is not openable.
+fn link_in_term(term: &Term<Listener>, point: Point) -> Option<(String, Vec<Point>)> {
+    let grid = term.grid();
+    let rows = term.screen_lines() as i32;
+    let last = Column(term.columns() - 1);
+    if let Some(link) = grid[point].hyperlink() {
+        let uri = link.uri().to_string();
+        // The cells sharing the link on this row.
+        let cells = (0..term.columns())
+            .map(|c| Point::new(point.line, Column(c)))
+            .filter(|p| grid[*p].hyperlink().is_some_and(|l| l == link))
+            .collect();
+        return openable(&uri).then_some((uri, cells));
+    }
+    // The logical line: the rows joined while one ends with the wrap flag.
+    let wraps = |line: i32| {
+        grid[Point::new(Line(line), last)]
+            .flags
+            .contains(Flags::WRAPLINE)
+    };
+    let mut first = point.line.0;
+    while first > 0 && wraps(first - 1) {
+        first -= 1;
+    }
+    let mut end = point.line.0;
+    while end + 1 < rows && wraps(end) {
+        end += 1;
+    }
+    let mut text = String::new();
+    let mut at = Vec::new();
+    for line in first..=end {
+        for col in 0..term.columns() {
+            let p = Point::new(Line(line), Column(col));
+            let cell = &grid[p];
+            if cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            text.push(cell.c);
+            at.push(p);
+        }
+    }
+    let range = find_links(&text).into_iter().find(|r| {
+        at.get(r.clone())
+            .is_some_and(|cells| cells.contains(&point))
+    })?;
+    let url: String = text.chars().skip(range.start).take(range.len()).collect();
+    openable(&url).then(|| (url, at[range].to_vec()))
+}
+
+/// Starts the browser on URL, if it is a web address; it does not wait for it and shows no errors.
+fn open_in_browser(url: &str) {
+    if !openable(url) {
+        return;
+    }
+    // One argument, no shell: the address cannot become a command.
+    if let Ok(mut child) = std::process::Command::new("xdg-open")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        // Reaped in the background so it does not stay a zombie.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
 
 /// How a cell's underline is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -342,6 +477,8 @@ impl Terminal {
             pid,
             size,
             cell: egui::vec2(8.0, 16.0),
+            opener: Arc::new(open_in_browser),
+            hint: Vec::new(),
             held: None,
             last_cell: None,
             local: false,
@@ -509,7 +646,8 @@ impl Terminal {
             .unwrap()
             .get_or_insert_with(|| ui.ctx().clone());
         self.resize(fit(egui::vec2(rect.width() - BAR, rect.height()), cell));
-        if !self.report_mouse(ui, &resp, rect) {
+        // With Ctrl held over an address the pointer is for the link, not for the program or the selection.
+        if !self.link(ui, &resp, rect) && !self.report_mouse(ui, &resp, rect) {
             self.mouse(ui, &resp, rect.min);
         }
         let focused = resp.has_focus();
@@ -599,6 +737,34 @@ impl Terminal {
                 .send_viewport_cmd(egui::ViewportCommand::RequestPaste),
             None => {}
         }
+    }
+
+    /// Ctrl over a web address makes it a link: underlined, a hand for the pointer, and a click opens it.
+    /// Returns whether the pointer is over one (then it is not for the program nor for the selection).
+    fn link(&mut self, ui: &egui::Ui, resp: &egui::Response, rect: egui::Rect) -> bool {
+        self.hint.clear();
+        if !ui.input(|i| i.modifiers.ctrl) {
+            return false;
+        }
+        let Some(pos) = ui
+            .input(|i| i.pointer.hover_pos())
+            .filter(|p| Self::text_area(rect).contains(*p))
+        else {
+            return false;
+        };
+        let Some((url, cells)) = link_in_term(
+            &self.term.lock(),
+            point_at(pos, rect.min, self.cell, self.size).0,
+        ) else {
+            return false;
+        };
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        self.hint = cells;
+        if resp.clicked() {
+            resp.request_focus();
+            (self.opener)(&url);
+        }
+        true
     }
 
     /// When the program in the terminal asked for the mouse (tmux with `mouse on`, vim, htop, less...) the
@@ -862,6 +1028,13 @@ impl Terminal {
             };
         }
         run.draw(&p, at(run.line, run.col), cell, font);
+        for point in &self.hint {
+            let from = at(point.line.0, point.column.0) + egui::vec2(0.0, cell.y - 2.0);
+            p.line_segment(
+                [from, from + egui::vec2(cell.x, 0.0)],
+                egui::Stroke::new(1.0, CURSOR),
+            );
+        }
         let cursor = content.cursor;
         if cursor.shape != CursorShape::Hidden {
             let r = egui::Rect::from_min_size(at(cursor.point.line.0, cursor.point.column.0), cell);
@@ -2238,6 +2411,213 @@ mod tests {
         assert!(!run.joins(0, 2, red, None, bold));
         run.style = bold;
         assert!(run.joins(0, 2, red, None, bold));
+    }
+
+    #[test]
+    fn finds_web_addresses_in_text() {
+        let found = |t: &str| -> Vec<String> {
+            find_links(t)
+                .into_iter()
+                .map(|r| t.chars().skip(r.start).take(r.len()).collect())
+                .collect()
+        };
+        assert_eq!(
+            found("see https://example.com/a?b=1#c now"),
+            ["https://example.com/a?b=1#c"]
+        );
+        assert_eq!(
+            found("http://a.io and https://b.io/x"),
+            ["http://a.io", "https://b.io/x"]
+        );
+        // Punctuation around the address is not part of it.
+        assert_eq!(found("(https://example.com/x)"), ["https://example.com/x"]);
+        assert_eq!(found("go to https://example.com."), ["https://example.com"]);
+        assert_eq!(
+            found("<https://example.com/x>, ok"),
+            ["https://example.com/x"]
+        );
+        assert_eq!(
+            found("\"https://example.com/x\";"),
+            ["https://example.com/x"]
+        );
+        // A parenthesis that belongs to the address stays.
+        assert_eq!(
+            found("https://en.wikipedia.org/wiki/Rust_(language)"),
+            ["https://en.wikipedia.org/wiki/Rust_(language)"]
+        );
+        assert_eq!(found("[x](https://e.com/a)"), ["https://e.com/a"]);
+        // Not an address: no host, or another scheme.
+        assert!(found("https:// and http://").is_empty());
+        assert!(found("ftp://example.com javascript:alert(1)").is_empty());
+        assert!(found("nothing here").is_empty());
+        // Columns count characters, not bytes.
+        assert_eq!(find_links("é https://a.io"), vec![2..14]);
+    }
+
+    #[test]
+    fn only_web_addresses_are_opened() {
+        assert!(openable("https://example.com/x"));
+        assert!(openable("http://example.com"));
+        for bad in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "ftp://example.com",
+            "-o/tmp/x",
+            "--help",
+            "https://",
+            "",
+            "https://exa mple.com",
+            "https://example.com\n--version",
+        ] {
+            assert!(!openable(bad), "{bad:?}");
+        }
+    }
+
+    /// A session that printed LINE (with printf's FORMAT: `%s` as is, `%b` with escapes), in a window.
+    fn printed_window(
+        s: &Server,
+        format: &str,
+        line: &str,
+    ) -> egui_kittest::Harness<'static, Terminal> {
+        use egui_kittest::Harness;
+        let t = Terminal::attach("one", &s.env, (80, 24), None).unwrap();
+        until("the session's screen", &t, |x| x.contains("hello-from-one"));
+        t.send(format!("printf '{format}\\n' '{line}'\r").into_bytes());
+        until("the line", &t, |x| x.contains("LINK-DONE"));
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(640.0, 400.0))
+            .build_ui_state(|ui, t: &mut Terminal| _ = t.show(ui, "Terminal"), t);
+        h.step();
+        h.step();
+        h
+    }
+
+    fn link_window(s: &Server, line: &str) -> egui_kittest::Harness<'static, Terminal> {
+        printed_window(s, "%s", line)
+    }
+
+    /// The window's cell holding the first character of TEXT on the screen.
+    fn find_cell(h: &egui_kittest::Harness<'static, Terminal>, text: &str) -> (u16, u16) {
+        let screen = h.state().text();
+        let lines: Vec<&str> = screen.lines().collect();
+        let row = lines
+            .iter()
+            .rposition(|l| l.contains(text))
+            .expect("the text is on the screen");
+        let line = lines[row];
+        let col = line.find(text).unwrap();
+        (line[..col].chars().count() as u16 + 1, row as u16 + 1)
+    }
+
+    fn opened_by(h: &mut egui_kittest::Harness<'static, Terminal>) -> Arc<Mutex<Vec<String>>> {
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let sink = opened.clone();
+        h.state_mut().opener =
+            Arc::new(move |url: &str| sink.lock().unwrap().push(url.to_string()));
+        opened
+    }
+
+    fn click_with(h: &mut egui_kittest::Harness<'static, Terminal>, at: egui::Pos2, m: Modifiers) {
+        h.event(Event::ModifiersChanged(m));
+        h.event(Event::PointerMoved(at));
+        h.step();
+        for pressed in [true, false] {
+            h.event(Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: m,
+            });
+            h.step();
+        }
+        h.event(Event::ModifiersChanged(Modifiers::NONE));
+        h.step();
+    }
+
+    #[test]
+    fn ctrl_click_opens_the_address_under_the_pointer() {
+        let s = Server::new("link-click");
+        s.session("one", "hello-from-one");
+        let mut h = link_window(&s, "docs: https://example.com/guide?x=1 (LINK-DONE)");
+        let opened = opened_by(&mut h);
+        let (col, row) = find_cell(&h, "https://");
+        // Over the address, with Ctrl.
+        let inside = cell_center(&h, col + 10, row);
+        click_with(&mut h, inside, Modifiers::CTRL);
+        assert_eq!(*opened.lock().unwrap(), ["https://example.com/guide?x=1"]);
+        // Without Ctrl a click only clicks.
+        click_with(&mut h, inside, Modifiers::NONE);
+        // Ctrl elsewhere on the line opens nothing.
+        let elsewhere = cell_center(&h, 2, row);
+        click_with(&mut h, elsewhere, Modifiers::CTRL);
+        assert_eq!(opened.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_address_wrapped_over_two_rows_is_one_link() {
+        let s = Server::new("link-wrap");
+        s.session("one", "hello-from-one");
+        let long = format!("https://example.com/{}", "a".repeat(90));
+        let mut h = link_window(&s, &format!("{long} LINK-DONE"));
+        let opened = opened_by(&mut h);
+        let (col, row) = find_cell(&h, "https://");
+        // The click lands on the second row of the address.
+        let second_row = cell_center(&h, col + 3, row + 1);
+        click_with(&mut h, second_row, Modifiers::CTRL);
+        assert_eq!(*opened.lock().unwrap(), [long]);
+    }
+
+    /// The address under POINT of a terminal that was sent BYTES (no tmux in between).
+    fn link_in(bytes: &[u8], point: Point) -> Option<String> {
+        use alacritty_terminal::vte::ansi::Processor;
+        let mut term = Term::new(
+            Config::default(),
+            &Size(40, 5),
+            Listener(Arc::new(Shared::default())),
+        );
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut term, bytes);
+        link_in_term(&term, point).map(|l| l.0)
+    }
+
+    #[test]
+    fn an_explicit_hyperlink_opens_its_target_not_its_text() {
+        // OSC 8: the text says one thing, the link another.
+        let bytes = b"\x1b]8;id=a;https://target.example/page\x1b\\click\x1b]8;;\x1b\\ end";
+        let at = |col| Point::new(Line(0), Column(col));
+        assert_eq!(
+            link_in(bytes, at(1)).as_deref(),
+            Some("https://target.example/page")
+        );
+        assert_eq!(link_in(bytes, at(7)), None, "past the link");
+    }
+
+    #[test]
+    fn an_explicit_hyperlink_to_another_scheme_is_not_opened() {
+        let bytes = b"\x1b]8;;file:///etc/passwd\x1b\\click\x1b]8;;\x1b\\";
+        assert_eq!(link_in(bytes, Point::new(Line(0), Column(1))), None);
+        let bytes = b"\x1b]8;;javascript:alert(1)\x1b\\click\x1b]8;;\x1b\\";
+        assert_eq!(link_in(bytes, Point::new(Line(0), Column(1))), None);
+    }
+
+    #[test]
+    fn ctrl_click_on_a_link_wins_over_the_mouse_report() {
+        let s = Server::new("link-vs-mouse");
+        s.session("one", "hello-from-one");
+        let mut h = mouse_window(&s);
+        let opened = opened_by(&mut h);
+        h.state().send(b"https://example.com/in-cat\r".to_vec());
+        until("the address", h.state(), |x| {
+            x.contains("https://example.com/in-cat")
+        });
+        h.step();
+        let (col, row) = find_cell(&h, "https://");
+        let at = cell_center(&h, col + 6, row);
+        click_with(&mut h, at, Modifiers::CTRL);
+        assert_eq!(*opened.lock().unwrap(), ["https://example.com/in-cat"]);
+        // The program saw no click: only its own echo of what was typed is on the screen.
+        let screen = h.state().text();
+        assert!(!screen.contains("^[[<"), "{screen}");
     }
 
     #[test]
