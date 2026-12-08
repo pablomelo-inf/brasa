@@ -851,7 +851,12 @@ impl Terminal {
             resp.request_focus();
         }
         let (press, now) = ui.input(|i| (i.pointer.press_origin(), i.pointer.interact_pos()));
-        if resp.double_clicked() {
+        if resp.triple_clicked() {
+            // The whole line, as in every terminal.
+            if let Some((point, side)) = now.map(at) {
+                self.select(point, side, SelectionType::Lines);
+            }
+        } else if resp.double_clicked() {
             if let Some((point, side)) = now.map(at) {
                 self.select(point, side, SelectionType::Semantic);
             }
@@ -863,6 +868,10 @@ impl Terminal {
             if let Some((point, side)) = now.map(at) {
                 self.select_to(point, side);
             }
+        } else if resp.clicked_by(egui::PointerButton::Middle) {
+            // The middle button pastes, as terminals do; the window has the clipboard, not X's primary selection.
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
         } else if resp.clicked() {
             self.clear_selection();
         }
@@ -2438,6 +2447,82 @@ mod tests {
             "only the click in the text was reported: {}",
             h.state().text()
         );
+    }
+
+    #[test]
+    fn three_clicks_select_the_whole_line_and_two_a_word() {
+        let s = Server::new("triple");
+        s.session("one", "hello-from-one more words here");
+        let t = Terminal::attach("one", &s.env, (80, 24), None).unwrap();
+        until("the screen", &t, |x| x.contains("more words here"));
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(640.0, 400.0))
+            // Clicks close together in time, as a hand makes them (egui's limit is 0.3 s).
+            .with_step_dt(0.02)
+            .build_ui_state(|ui, t: &mut Terminal| _ = t.show(ui, "Terminal"), t);
+        h.step();
+        let at = cell_center(&h, 17, 1);
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        h.event(Event::PointerMoved(at));
+        h.step();
+        let click = |h: &mut egui_kittest::Harness<'static, Terminal>| {
+            h.event(button(true));
+            h.step();
+            h.event(button(false));
+            h.step();
+        };
+        click(&mut h);
+        click(&mut h);
+        assert_eq!(
+            h.state().selection_text().as_deref(),
+            Some("more"),
+            "two clicks: the word"
+        );
+        click(&mut h);
+        assert_eq!(
+            h.state().selection_text().map(|t| t.trim_end().to_owned()),
+            Some("hello-from-one more words here".to_owned()),
+            "three clicks: the line"
+        );
+    }
+
+    #[test]
+    fn the_middle_button_asks_for_a_paste() {
+        let s = Server::new("middle");
+        s.session("one", "hello-from-one");
+        let t = Terminal::attach("one", &s.env, (80, 24), None).unwrap();
+        until("the screen", &t, |x| x.contains("hello-from-one"));
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(640.0, 400.0))
+            .build_ui_state(|ui, t: &mut Terminal| _ = t.show(ui, "Terminal"), t);
+        h.step();
+        let at = cell_center(&h, 5, 3);
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Middle,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let asked = |h: &egui_kittest::Harness<'static, Terminal>| {
+            h.output().viewport_output.values().any(|v| {
+                v.commands
+                    .iter()
+                    .any(|c| matches!(c, egui::ViewportCommand::RequestPaste))
+            })
+        };
+        h.event(Event::PointerMoved(at));
+        h.step();
+        assert!(!asked(&h));
+        h.event(button(true));
+        h.step();
+        h.event(button(false));
+        h.step();
+        assert!(asked(&h), "a middle click requests the clipboard");
     }
 
     #[test]

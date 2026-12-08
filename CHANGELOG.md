@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- brasa: three clicks in the terminal select the whole line (two still pick a word), and the middle button pastes the clipboard (the window has the clipboard, not X's primary selection).
 - brasa: zoom in the terminal: Ctrl+`+` (or `=`), Ctrl+`-` and Ctrl+`0` (back to 13) while it has focus, and Ctrl+wheel over it, from 8 to 32 points; the size is shared by every session of the window and the shortcuts do not reach the program. The window fits the screen to the new cell size.
 - brasa: Ctrl+click opens a web address (`http` or `https`) shown in the terminal, in the browser (`xdg-open`); with Ctrl held the address under the pointer is underlined and the pointer becomes a hand. It finds addresses written in the text, without the punctuation around them and across a line that tmux wrapped, and the explicit hyperlinks (OSC 8) of the program's output. Only those two schemes are ever opened: the text of a terminal is not trusted. Explicit hyperlinks are handled by the window, but tmux does not pass them on to it yet, so for now it is the written addresses that open.
 - brasa: the terminal draws the text styles programs ask for: bold, italic, dim, strike-through and the underlines (single, double, curly, dotted and dashed), as `ls --color`, `git diff`, `man`, compiler errors and editors use them. The built-in font has no bold, so bold is drawn with a slightly thicker stroke.
