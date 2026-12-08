@@ -2,14 +2,24 @@
 //! The real one reads tmux directly and runs every action through `tm`, with the session name as one
 //! argument (never through a shell).
 
+use crate::attention::Seen;
 use crate::terminal::Terminal;
 use crate::tmux::{self, Session};
 use eframe::egui;
+use std::collections::HashMap;
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub trait Engine: Send + Sync + 'static {
     fn sessions(&self) -> Vec<Session>;
     fn preview(&self, name: &str) -> String;
     fn last_save(&self) -> Option<u64>;
+    /// What tmux says about each session's windows, for the sessions that wait for the user.
+    fn windows(&self) -> HashMap<String, Seen>;
+    /// The clock, in seconds since 1970 (behind the trait so tests can move it).
+    fn now(&self) -> u64;
+    /// A desktop notification (it never blocks and never fails: without a notifier there is none).
+    fn notify(&self, title: &str, body: &str);
     /// Whether setup ran here (tm _configured): if not, the window opens on the setup assistant.
     fn configured(&self) -> bool;
     /// A live terminal on SESSION (tmux attach), redrawing CTX; none if it cannot open one.
@@ -30,6 +40,56 @@ impl Engine for Tm {
     }
     fn last_save(&self) -> Option<u64> {
         tmux::last_save()
+    }
+    fn windows(&self) -> HashMap<String, Seen> {
+        tmux::windows()
+    }
+    fn now(&self) -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+    fn notify(&self, title: &str, body: &str) {
+        let (title, body) = (title.to_string(), body.to_string());
+        // On a thread of its own: waiting for the notifier must not stop the window.
+        std::thread::spawn(move || {
+            // Arguments, never a shell; "--" so a session name that starts with "-" is not an option.
+            let sent = Command::new("notify-send")
+                .args([
+                    "--app-name=brasa",
+                    "--icon=brasa",
+                    "--expire-time=8000",
+                    "--",
+                ])
+                .args([&title, &body])
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if !sent {
+                // The desktop's own D-Bus service, through gdbus (it comes with GNOME).
+                let _ = Command::new("gdbus")
+                    .args([
+                        "call",
+                        "--session",
+                        "--dest=org.freedesktop.Notifications",
+                        "--object-path=/org/freedesktop/Notifications",
+                        "--method=org.freedesktop.Notifications.Notify",
+                        "--",
+                        "brasa",
+                        "0",
+                        "brasa",
+                        &gvariant_string(&title),
+                        &gvariant_string(&body),
+                        "[]",
+                        "{}",
+                        "8000",
+                    ])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        });
     }
     fn configured(&self) -> bool {
         tmux::run_tm(&["_configured".to_string()]).is_ok()
@@ -110,6 +170,25 @@ fn expand(dir: &str, home: &str) -> String {
     }
 }
 
+/// TEXT as a GVariant string literal, which gdbus reads its arguments as: in single quotes, with the
+/// backslash and the quote escaped, so a session name cannot end the string and add to the call.
+fn gvariant_string(text: &str) -> String {
+    let mut out = String::from("'");
+    for c in text.chars() {
+        match c {
+            '\\' | '\'' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '\n' => out.push_str("\\n"),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,5 +247,19 @@ mod tests {
         ] {
             assert!(a.args("/h").is_err(), "{a:?}");
         }
+    }
+
+    #[test]
+    fn a_text_cannot_break_out_of_its_gvariant_quotes() {
+        assert_eq!(gvariant_string("book: bell"), "'book: bell'");
+        assert_eq!(gvariant_string("it's"), "'it\\'s'");
+        assert_eq!(gvariant_string("a\\b"), "'a\\\\b'");
+        assert_eq!(gvariant_string("two\nlines"), "'two\\nlines'");
+        assert_eq!(
+            gvariant_string("x\u{7}y"),
+            "'xy'",
+            "control characters are dropped"
+        );
+        assert_eq!(gvariant_string("'; evil ['"), "'\\'; evil [\\''");
     }
 }

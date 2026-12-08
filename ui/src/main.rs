@@ -2,6 +2,7 @@
 //! from the system. Every action runs through `tm` (bin/tm), so the window and the commands never disagree.
 
 mod app;
+mod attention;
 mod config;
 mod engine;
 mod i18n;
@@ -31,6 +32,16 @@ fn main() -> eframe::Result {
     let var = |k: &str| env::var(k).ok();
     let opts = app::Options {
         lang_file: config::language_path(var("XDG_CONFIG_HOME").as_deref(), var("HOME").as_deref()),
+        notify_file: config::config_path(
+            var("XDG_CONFIG_HOME").as_deref(),
+            var("HOME").as_deref(),
+            "notifications",
+        ),
+        attention_file: config::config_path(
+            var("XDG_CONFIG_HOME").as_deref(),
+            var("HOME").as_deref(),
+            "attention",
+        ),
         locale: messages_locale(var),
         home: var("HOME").unwrap_or_default(),
         background: true,
