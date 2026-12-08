@@ -63,7 +63,7 @@ sleep 1
 as_user tmux list-keys | grep -q 'resurrect/scripts/save.sh' && ok "tmux loaded the plugins from the package (resurrect's keys are bound)" || fail "the plugins were not loaded by tmux"
 as_user tm save >/dev/null 2>&1; sleep 1
 [ -e /home/tester/.local/share/tmux/resurrect/last ] && ok "tm save writes a save (resurrect from the package)" || fail "no save written"
-as_user tmux kill-server 2>/dev/null
+as_user tmux -S "/home/tester/.tmx/tmux-$(id -u tester)/default" kill-server 2>/dev/null
 
 apt-get remove -y -qq brasa >/dev/null 2>&1
 { [ ! -e /usr/share/brasa ] && [ ! -e /usr/bin/tm ] && [ ! -e /usr/bin/brasa ]; } && ok "removing the package removes its files" || fail "files left after removal"
