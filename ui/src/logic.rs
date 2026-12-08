@@ -2,15 +2,12 @@
 
 use crate::tmux::Session;
 
-/// Sessions whose name or folder contains FILTER, as plain text and in any case.
-pub fn filter<'a>(sessions: &'a [Session], filter: &str) -> Vec<&'a Session> {
-    let f = filter.to_lowercase();
-    sessions
-        .iter()
-        .filter(|s| {
-            f.is_empty() || s.name.to_lowercase().contains(&f) || s.path.to_lowercase().contains(&f)
-        })
-        .collect()
+/// Whether S's name or folder contains FILTER_LOWER, as plain text and in any case (the filter already in
+/// lower case; an empty one matches all).
+pub fn matches(s: &Session, filter_lower: &str) -> bool {
+    filter_lower.is_empty()
+        || s.name.to_lowercase().contains(filter_lower)
+        || s.path.to_lowercase().contains(filter_lower)
 }
 
 /// The selected name if it is still shown, else the first shown, else none.
@@ -99,6 +96,12 @@ pub fn cycle(at: usize, count: usize, step: isize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sessions whose name or folder contains FILTER.
+    fn filter<'a>(sessions: &'a [Session], filter: &str) -> Vec<&'a Session> {
+        let f = filter.to_lowercase();
+        sessions.iter().filter(|s| matches(s, &f)).collect()
+    }
 
     fn s(name: &str, path: &str, attached: bool) -> Session {
         Session {
