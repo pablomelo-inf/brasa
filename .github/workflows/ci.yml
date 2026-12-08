@@ -35,6 +35,8 @@ jobs:
           persist-credentials: false
       - name: Lint (shellcheck, markdownlint)
         run: tests/lint.sh
+      - name: Landing page (build and tests)
+        run: python3 site/test_site.py
 
   ui:
     # The brasa window, same as "make ui-test" and "make ui-smoke": Rust formatting, clippy with warnings
