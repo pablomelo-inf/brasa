@@ -1,4 +1,5 @@
-//! The color emoji font of the system, when there is one.
+//! The fonts of the terminal: the one the user picks, symbols for the prompts that need them, and the color
+//! emoji font of the system, when there is one.
 //!
 //! The window carries only black-and-white emoji (egui's built-in font). A program that prints an emoji
 //! gets the colored one if the machine has Noto Color Emoji, which egui draws (its `CBDT`, `COLR` and
@@ -58,19 +59,201 @@ pub fn with_color_emoji(defs: &mut FontDefinitions, data: Vec<u8>) {
     }
 }
 
-/// Gives CTX the system's color emoji font, if the machine has it.
-pub fn install(ctx: &egui::Context) {
-    let Some(data) = find(|path| read_limited(Path::new(path), MAX_BYTES)) else {
-        return;
-    };
+/// A monospace font of the system: its family name and the file that holds it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Font {
+    pub family: String,
+    pub file: String,
+}
+
+/// What `fc-list` prints for [`LIST_ARGS`]: one font per line, "family<TAB>style<TAB>file".
+pub const LIST_ARGS: [&str; 3] = [
+    ":spacing=mono",
+    "-f",
+    "%{family[0]}\t%{style[0]}\t%{file}\n",
+];
+
+/// The monospace families in OUTPUT (fc-list), one each, by name. Only plain TrueType and OpenType files
+/// (a collection needs an index egui does not take), the regular style when there is one, and never the
+/// emoji font, which is not for text.
+pub fn scan(output: &str) -> Vec<Font> {
+    let mut best: std::collections::BTreeMap<String, (bool, String)> = Default::default();
+    for line in output.lines() {
+        let mut parts = line.splitn(3, '\t');
+        let (Some(family), Some(style), Some(file)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let lower = file.to_ascii_lowercase();
+        if family.is_empty()
+            || !valid_name(family)
+            || family.contains("Emoji")
+            || !(lower.ends_with(".ttf") || lower.ends_with(".otf"))
+        {
+            continue;
+        }
+        let regular = matches!(
+            style.split(',').next(),
+            None | Some("" | "Regular" | "Book" | "Medium")
+        );
+        match best.get(family) {
+            Some((true, _)) => {}
+            Some((false, _)) | None => {
+                best.insert(family.to_owned(), (regular, file.to_owned()));
+            }
+        }
+    }
+    best.into_iter()
+        .map(|(family, (_, file))| Font { family, file })
+        .collect()
+}
+
+/// A family name that is safe to keep in a file and show: short, one line, no control characters.
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 100 && !name.chars().any(char::is_control)
+}
+
+/// The font named NAME among FONTS.
+pub fn pick<'a>(fonts: &'a [Font], name: &str) -> Option<&'a Font> {
+    fonts.iter().find(|f| f.family == name)
+}
+
+/// The first font of FONTS that carries the prompt symbols: a Nerd Font or a "Symbols" family.
+pub fn symbols(fonts: &[Font]) -> Option<&Font> {
+    fonts
+        .iter()
+        .find(|f| f.family.contains("Nerd Font") || f.family.contains("Symbols"))
+}
+
+/// Puts the font DATA in DEFS first for the terminal's monospace text, ahead of the built-in ones, which
+/// stay behind for what it lacks.
+pub fn with_text_font(defs: &mut FontDefinitions, data: Vec<u8>) {
+    const TEXT: &str = "BrasaText";
+    defs.font_data
+        .insert(TEXT.to_owned(), Arc::new(FontData::from_owned(data)));
+    let list = defs.families.entry(FontFamily::Monospace).or_default();
+    list.retain(|n| n != TEXT);
+    list.insert(0, TEXT.to_owned());
+}
+
+/// Puts the symbols font DATA in DEFS right after the text fonts.
+pub fn with_symbols(defs: &mut FontDefinitions, data: Vec<u8>) {
+    const SYMBOLS: &str = "BrasaSymbols";
+    defs.font_data
+        .insert(SYMBOLS.to_owned(), Arc::new(FontData::from_owned(data)));
+    let list = defs.families.entry(FontFamily::Monospace).or_default();
+    list.retain(|n| n != SYMBOLS);
+    let at = list
+        .iter()
+        .position(|n| n == "egui-icons" || n.contains("moji"))
+        .unwrap_or(list.len());
+    list.insert(at, SYMBOLS.to_owned());
+}
+
+/// The definitions for the window: the CHOSEN font (a family of FONTS) in the terminal, symbols when the
+/// machine has them, then the color emoji.
+pub fn definitions(fonts: &[Font], chosen: Option<&str>) -> FontDefinitions {
+    let read = |f: &Font| read_limited(Path::new(&f.file), MAX_BYTES);
     let mut defs = FontDefinitions::default();
-    with_color_emoji(&mut defs, data);
-    ctx.set_fonts(defs);
+    if let Some(data) = chosen.and_then(|n| pick(fonts, n)).and_then(read) {
+        with_text_font(&mut defs, data);
+    }
+    if let Some(data) = symbols(fonts).and_then(read) {
+        with_symbols(&mut defs, data);
+    }
+    if let Some(data) = find(|path| read_limited(Path::new(path), MAX_BYTES)) {
+        with_color_emoji(&mut defs, data);
+    }
+    defs
+}
+
+/// Gives CTX the fonts for CHOSEN (see [`definitions`]).
+pub fn install(ctx: &egui::Context, fonts: &[Font], chosen: Option<&str>) {
+    ctx.set_fonts(definitions(fonts, chosen));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const LISTING: &str = "DejaVu Sans Mono\tBold\t/f/DejaVuSansMono-Bold.ttf\n\
+DejaVu Sans Mono\tBook\t/f/DejaVuSansMono.ttf\n\
+Noto Color Emoji\tRegular\t/f/NotoColorEmoji.ttf\n\
+Courier 10 Pitch\tRegular\t/f/c.pcf.gz\n\
+Some Collection\tRegular\t/f/c.ttc\n\
+Hack Nerd Font\tRegular\t/f/HackNerd.otf\n\
+bad line without tabs\n\
+Ubuntu Mono\tItalic\t/f/UbuntuMono-I.ttf\n";
+
+    #[test]
+    fn the_scan_lists_one_regular_text_font_per_family() {
+        let found = scan(LISTING);
+        let names: Vec<_> = found.iter().map(|f| f.family.as_str()).collect();
+        assert_eq!(names, ["DejaVu Sans Mono", "Hack Nerd Font", "Ubuntu Mono"]);
+        assert_eq!(found[0].file, "/f/DejaVuSansMono.ttf", "Book beats Bold");
+        assert_eq!(
+            found[2].file, "/f/UbuntuMono-I.ttf",
+            "no regular: the only one"
+        );
+        assert!(scan("").is_empty());
+    }
+
+    #[test]
+    fn a_name_must_be_short_and_one_line() {
+        assert!(valid_name("Ubuntu Mono"));
+        assert!(!valid_name(""));
+        assert!(!valid_name("a\nb"));
+        assert!(!valid_name(&"x".repeat(101)));
+    }
+
+    #[test]
+    fn symbols_come_from_a_nerd_font_when_there_is_one() {
+        let found = scan(LISTING);
+        assert_eq!(
+            symbols(&found).map(|f| f.family.as_str()),
+            Some("Hack Nerd Font")
+        );
+        assert_eq!(symbols(&found[..1]), None);
+        assert_eq!(
+            pick(&found, "Ubuntu Mono").map(|f| f.file.as_str()),
+            Some("/f/UbuntuMono-I.ttf")
+        );
+        assert_eq!(pick(&found, "Nope"), None);
+    }
+
+    #[test]
+    fn the_chosen_font_leads_the_terminal_and_symbols_follow() {
+        let mut defs = FontDefinitions::default();
+        with_symbols(&mut defs, vec![0; 4]);
+        with_text_font(&mut defs, vec![0; 4]);
+        let list = &defs.families[&FontFamily::Monospace];
+        assert_eq!(list[0], "BrasaText");
+        let at = |n: &str| list.iter().position(|x| x == n).unwrap();
+        assert!(at("Hack") < at("BrasaSymbols"), "{list:?}");
+        assert!(at("BrasaSymbols") < at("egui-icons"), "{list:?}");
+        with_text_font(&mut defs, vec![1; 4]);
+        assert_eq!(
+            defs.families[&FontFamily::Monospace]
+                .iter()
+                .filter(|n| *n == "BrasaText")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn an_unknown_or_unreadable_choice_changes_nothing() {
+        let fonts = vec![Font {
+            family: "Gone".into(),
+            file: "/nonexistent/x.ttf".into(),
+        }];
+        let plain = definitions(&[], None);
+        for chosen in [None, Some("Gone"), Some("Other")] {
+            let d = definitions(&fonts, chosen);
+            assert!(!d.font_data.contains_key("BrasaText"), "{chosen:?}");
+        }
+        assert!(!plain.font_data.contains_key("BrasaText"));
+    }
 
     #[test]
     fn the_first_readable_path_wins() {

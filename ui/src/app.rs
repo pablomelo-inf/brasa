@@ -59,6 +59,10 @@ pub struct Options {
     pub attention_file: Option<PathBuf>,
     /// Where the desktop-notifications switch is kept ("on"/"off"); none: on, not saved.
     pub notify_file: Option<PathBuf>,
+    /// Where the terminal font (a family name) is kept; none: the default, not saved.
+    pub font_file: Option<PathBuf>,
+    /// The monospace fonts of the system, to pick the terminal's from.
+    pub fonts: Vec<crate::fonts::Font>,
     /// The system locale (LANG), for the language until the user picks one.
     pub locale: String,
     /// Expands "~" in the folder of a new session.
@@ -112,6 +116,8 @@ pub struct BrasaApp {
     titled: usize,
     /// Tell the desktop when a session waits and the window is behind.
     notify: bool,
+    /// The family picked for the terminal; none: the default.
+    font: Option<String>,
     status: Status,
     dialog: Option<Dialog>,
     /// Put the keyboard in the dialog's first field (or the filter) on the next frame.
@@ -174,6 +180,7 @@ impl BrasaApp {
             .as_deref()
             .and_then(config::read_switch)
             .unwrap_or(true);
+        let font = opts.font_file.as_deref().and_then(config::read_name);
         let attention = opts
             .attention_file
             .as_ref()
@@ -196,6 +203,7 @@ impl BrasaApp {
             focused: true,
             titled: 0,
             notify,
+            font,
             status: Status {
                 text: lang.texts().hint.to_string(),
                 error: false,
@@ -281,6 +289,17 @@ impl BrasaApp {
             self.engine.notify("brasa", &body);
         }
         self.reorder();
+    }
+
+    /// Picks the terminal font (none: the default), keeps the choice and applies it.
+    fn choose_font(&mut self, name: Option<String>, ctx: &egui::Context) {
+        if let Some(file) = &self.opts.font_file
+            && let Err(e) = config::write_name(file, name.as_deref())
+        {
+            self.say(e, true);
+        }
+        crate::fonts::install(ctx, &self.opts.fonts, name.as_deref());
+        self.font = name;
     }
 
     fn toggle_notifications(&mut self) {
@@ -772,6 +791,27 @@ impl BrasaApp {
                     egui::Button::selectable(!self.list_hidden, t.m_list).shortcut_text("Ctrl+B");
                 if ui.add(list).clicked() {
                     self.list_hidden = !self.list_hidden;
+                }
+                if !self.opts.fonts.is_empty() {
+                    let mut chosen = None;
+                    ui.menu_button(t.m_font, |ui| {
+                        if ui
+                            .selectable_label(self.font.is_none(), t.font_default)
+                            .clicked()
+                        {
+                            chosen = Some(None);
+                        }
+                        for f in &self.opts.fonts {
+                            let on = self.font.as_deref() == Some(f.family.as_str());
+                            if ui.selectable_label(on, &f.family).clicked() {
+                                chosen = Some(Some(f.family.clone()));
+                            }
+                        }
+                    });
+                    if let Some(name) = chosen {
+                        self.choose_font(name, ctx);
+                        ui.close();
+                    }
                 }
             });
             ui.menu_button(t.menu_help, |ui| {
@@ -1679,11 +1719,22 @@ mod tests {
         lang_file: PathBuf,
         smoke_file: Option<PathBuf>,
     ) -> Harness<'static, BrasaApp> {
+        window_with_fonts(engine, lang_file, smoke_file, Vec::new())
+    }
+
+    fn window_with_fonts(
+        engine: Arc<Fake>,
+        lang_file: PathBuf,
+        smoke_file: Option<PathBuf>,
+        fonts: Vec<crate::fonts::Font>,
+    ) -> Harness<'static, BrasaApp> {
         let app = BrasaApp::new(
             engine,
             Options {
                 attention_file: lang_file.parent().map(|d| d.join("attention")),
                 notify_file: lang_file.parent().map(|d| d.join("notifications")),
+                font_file: lang_file.parent().map(|d| d.join("font")),
+                fonts,
                 lang_file: Some(lang_file),
                 locale: "en_US.UTF-8".into(),
                 home: "/home/u".into(),
@@ -1846,6 +1897,44 @@ mod tests {
             notices(&f),
             [("brasa".to_string(), "2 need attention".to_string())]
         );
+    }
+
+    #[test]
+    fn the_terminal_font_is_picked_in_the_view_menu_and_kept() {
+        let lang = lang_file("font-menu", Some("en"));
+        let file = lang.parent().unwrap().join("font");
+        let font = |n: &str| crate::fonts::Font {
+            family: n.into(),
+            file: "/nonexistent/f.ttf".into(),
+        };
+        let fonts = vec![font("Alpha Mono"), font("Beta Mono")];
+        let mut h = window_with_fonts(fake(&["a"]), lang.clone(), None, fonts.clone());
+        click(&mut h, "View");
+        h.get_by_label_contains("Terminal font").click();
+        h.run();
+        h.get_by_label_contains("Alpha Mono");
+        h.get_by_label_contains("Default");
+        h.get_by_label_contains("Beta Mono").click();
+        h.run();
+        assert_eq!(std::fs::read_to_string(&file).unwrap().trim(), "Beta Mono");
+        assert_eq!(h.state().font.as_deref(), Some("Beta Mono"));
+        // A new window starts with it, and Default goes back (no file).
+        let mut h = window_with_fonts(fake(&["a"]), lang, None, fonts);
+        assert_eq!(h.state().font.as_deref(), Some("Beta Mono"));
+        click(&mut h, "View");
+        h.get_by_label_contains("Terminal font").click();
+        h.run();
+        h.get_by_label_contains("Default").click();
+        h.run();
+        assert!(!file.exists());
+        assert_eq!(h.state().font, None);
+    }
+
+    #[test]
+    fn without_fonts_listed_the_view_menu_has_no_font_entry() {
+        let mut h = english("font-none", fake(&["a"]));
+        click(&mut h, "View");
+        assert!(h.query_by_label_contains("Terminal font").is_none());
     }
 
     #[test]
@@ -2371,6 +2460,8 @@ mod tests {
             Options {
                 attention_file: None,
                 notify_file: None,
+                font_file: None,
+                fonts: Vec::new(),
                 lang_file: Some(lang),
                 locale: "en_US.UTF-8".into(),
                 home: "/home/u".into(),

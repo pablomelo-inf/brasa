@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- brasa: the terminal font is picked in View > Terminal font, from the monospace fonts the system lists (`fc-list`; plain `.ttf`/`.otf` files only), applied at once and kept in `~/.config/brasa/font`; Default goes back to the built-in. When a Nerd Font or a Symbols font is installed it is used for the prompt icons and powerline glyphs. Without `fc-list` the menu entry is not shown.
 - brasa: the terminal keeps the combining marks and the joiners of a cell: accents written as letter plus mark ("é" as e and an accent), emoji sequences (a family, a skin tone) and variation selectors no longer lose their second half. A wide character or one with marks is drawn alone at its column, so a glyph that is not exactly as wide as its cells cannot push the rest of the line. The window now carries egui's monochrome emoji fonts (a heart, a family, a check mark were empty boxes before); with Noto Color Emoji on the machine (the `fonts-noto-color-emoji` package, which the `.deb` recommends and Ubuntu desktops have) they are the colored ones, found at run time and without it the black-and-white ones stay; a family is drawn as its people side by side (the font cannot join them), with the invisible joiners left out of the drawing but kept when you copy.
 
 - brasa: zoom in the terminal: Ctrl+`+` (or `=`), Ctrl+`-` and Ctrl+`0` (back to 13) while it has focus, and Ctrl+wheel over it, from 8 to 32 points; the size is shared by every session of the window and the shortcuts do not reach the program. The window fits the screen to the new cell size.
