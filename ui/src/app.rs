@@ -456,6 +456,16 @@ impl BrasaApp {
         });
     }
 
+    /// A session action chosen in a menu, on the selected session.
+    fn session_choice(&mut self, choice: SessionChoice, ctx: &egui::Context) {
+        match choice {
+            SessionChoice::Open => self.on_current(Action::Open, ctx),
+            SessionChoice::Rename => self.ask_rename(),
+            SessionChoice::Detach => self.detach(ctx),
+            SessionChoice::Kill => self.ask_kill(),
+        }
+    }
+
     fn ask_rename(&mut self) {
         if let Some(s) = self.current() {
             let d = Dialog::Rename {
@@ -752,18 +762,8 @@ impl BrasaApp {
                 }
             });
             ui.menu_button(t.menu_session, |ui| {
-                if item(ui, t.m_open, "Enter", has_session).clicked() {
-                    self.on_current(Action::Open, ctx);
-                }
-                if item(ui, t.m_rename, "R", has_session).clicked() {
-                    self.ask_rename();
-                }
-                if item(ui, t.m_detach, "D", in_use).clicked() {
-                    self.detach(ctx);
-                }
-                ui.separator();
-                if item(ui, t.m_kill, "Del", has_session).clicked() {
-                    self.ask_kill();
+                if let Some(choice) = session_items(ui, t, has_session, in_use) {
+                    self.session_choice(choice, ctx);
                 }
             });
             ui.menu_button(t.menu_view, |ui| {
@@ -872,6 +872,7 @@ impl BrasaApp {
             return;
         }
         let mut clicked = None;
+        let mut chosen = None;
         egui::ScrollArea::vertical()
             .auto_shrink(false)
             .show(ui, |ui| {
@@ -882,13 +883,25 @@ impl BrasaApp {
                         .get(&s.name)
                         .and_then(|t| t.attention)
                         .map(|a| a.reason);
-                    if session_row(ui, s, selected, why.map(|r| reason_text(t, r))).clicked() {
+                    let row = session_row(ui, s, selected, why.map(|r| reason_text(t, r)));
+                    // A right click selects the row, as a left one does, and opens its menu.
+                    if row.clicked() || row.secondary_clicked() {
                         clicked = Some(s.name.clone());
                     }
+                    row.context_menu(|ui| {
+                        if let Some(choice) = session_items(ui, t, true, s.attached()) {
+                            chosen = Some((s.name.clone(), choice));
+                        }
+                    });
                 }
             });
         self.list_hovered = ui.rect_contains_pointer(ui.max_rect());
         self.select(clicked);
+        if let Some((name, choice)) = chosen {
+            // The menu belongs to the row it opened on, which may not be the selected one.
+            self.select(Some(name));
+            self.session_choice(choice, &ui.ctx().clone());
+        }
     }
 
     fn detail(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -1238,6 +1251,39 @@ fn logo(ui: &mut egui::Ui, size: f32, name: &str) {
 fn item(ui: &mut egui::Ui, text: &str, key: &str, enabled: bool) -> egui::Response {
     let button = egui::Button::new(text).shortcut_text(key);
     ui.add_enabled(enabled, button)
+}
+
+/// What a session's menu can do (the Session menu and the right-click menu of a row share it).
+#[derive(Clone, Copy)]
+enum SessionChoice {
+    Open,
+    Rename,
+    Detach,
+    Kill,
+}
+
+/// The session actions as menu items, with their keys; the one chosen, if any. DETACH: only a session in use.
+fn session_items(
+    ui: &mut egui::Ui,
+    t: &Texts,
+    has_session: bool,
+    in_use: bool,
+) -> Option<SessionChoice> {
+    let mut chosen = None;
+    if item(ui, t.m_open, "Enter", has_session).clicked() {
+        chosen = Some(SessionChoice::Open);
+    }
+    if item(ui, t.m_rename, "R", has_session).clicked() {
+        chosen = Some(SessionChoice::Rename);
+    }
+    if item(ui, t.m_detach, "D", in_use).clicked() {
+        chosen = Some(SessionChoice::Detach);
+    }
+    ui.separator();
+    if item(ui, t.m_kill, "Del", has_session).clicked() {
+        chosen = Some(SessionChoice::Kill);
+    }
+    chosen
 }
 
 fn muted(text: &str) -> RichText {
@@ -1955,6 +2001,75 @@ mod tests {
                 vec!["save"]
             ]
         );
+    }
+
+    #[test]
+    fn right_click_on_a_session_opens_its_menu_and_selects_it() {
+        let f = fake(&["api", "book"]);
+        let mut h = english("context-open", f.clone());
+        assert!(h.query_by_label("screen of api").is_some());
+        h.get_by_label("book").click_secondary();
+        h.run();
+        for item in [
+            "Open in a terminal window",
+            "Rename session",
+            "Detach clients",
+            "Kill session",
+        ] {
+            assert!(h.query_by_label_contains(item).is_some(), "{item}");
+        }
+        assert!(h.query_by_label("screen of book").is_some(), "selected");
+    }
+
+    #[test]
+    fn the_context_menu_acts_on_the_row_clicked_not_the_one_selected_before() {
+        let f = fake(&["api", "book"]);
+        let mut h = english("context-kill", f.clone());
+        h.get_by_label("book").click_secondary();
+        h.run();
+        h.get_by_label_contains("Kill session").click();
+        h.run();
+        assert!(h.query_by_label("Kill \"book\"?").is_some());
+        assert!(calls(&f).is_empty(), "it asks first");
+    }
+
+    #[test]
+    fn the_context_menu_opens_and_detaches_the_session() {
+        let f = fake(&["api", "book"]);
+        let mut h = english("context-actions", f.clone());
+        // "api" is in use: it can be detached. It is selected from the start, so its name is also the
+        // title of the detail pane: the row is the list box option.
+        h.get_by_role_and_label(egui::Role::ListBoxOption, "api")
+            .click_secondary();
+        h.run();
+        h.get_by_label_contains("Open in a terminal window").click();
+        h.run();
+        h.get_by_role_and_label(egui::Role::ListBoxOption, "api")
+            .click_secondary();
+        h.run();
+        h.get_by_label_contains("Detach clients").click();
+        h.run();
+        assert_eq!(
+            calls(&f),
+            [vec!["open", "--", "api"], vec!["detach", "api"]]
+        );
+    }
+
+    #[test]
+    fn the_context_menu_renames_and_detach_is_off_for_a_free_session() {
+        let f = fake(&["api", "book"]);
+        let mut h = english("context-free", f.clone());
+        h.get_by_label("book").click_secondary();
+        h.run();
+        h.get_by_label_contains("Detach clients").click();
+        h.run();
+        assert!(calls(&f).is_empty(), "book is free: nothing to detach");
+        h.get_by_role_and_label(egui::Role::ListBoxOption, "book")
+            .click_secondary();
+        h.run();
+        h.get_by_label_contains("Rename session").click();
+        h.run();
+        assert!(h.query_by_label("Name").is_some(), "the rename box opened");
     }
 
     #[test]

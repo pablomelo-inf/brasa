@@ -16,9 +16,11 @@ use alacritty_terminal::vte::ansi::{Color as AnsiColor, NamedColor, Rgb};
 use eframe::egui::{self, Color32, Key, Modifiers};
 use std::collections::HashMap;
 use std::io;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// A search in the session's history, done by tmux itself (copy mode): it finds, marks and scrolls.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +43,16 @@ pub struct Terminal {
     size: (u16, u16),
     /// A cell's size where it was last drawn (for the mouse).
     cell: egui::Vec2,
+    /// The button held down while the program has the mouse, and the cell the pointer was last reported in.
+    held: Option<u8>,
+    last_cell: Option<(u32, u32)>,
+    /// A Shift press started a selection of the window's own, which goes on until the button is released.
+    local: bool,
+    /// Where the screen is in tmux's history (the scroll bar), and when tmux was last asked.
+    history: Option<History>,
+    history_at: Instant,
+    /// Where in the thumb it was grabbed, as a fraction of the track: it stays under the pointer.
+    grab: f32,
 }
 
 /// What the PTY's thread tells the window.
@@ -87,6 +99,13 @@ const SCREEN: Color32 = Color32::from_rgb(0x12, 0x13, 0x17);
 const TEXT: Color32 = Color32::from_rgb(0xd6, 0xd7, 0xdc);
 const CURSOR: Color32 = Color32::from_rgb(0xfa, 0xb0, 0x05);
 const SELECTION: Color32 = Color32::from_rgb(0x8a, 0x3c, 0x0c);
+/// How often the scroll bar asks tmux where the screen is in the history, and how soon after the wheel.
+const HISTORY_EVERY: Duration = Duration::from_millis(500);
+const HISTORY_AFTER_WHEEL: Duration = Duration::from_millis(120);
+/// The scroll bar's width, at the right edge of the terminal (the text never runs under it).
+const BAR: f32 = 12.0;
+/// The shortest the bar's thumb gets, as a fraction of the track, so it can always be seen and hit.
+pub const MIN_THUMB: f32 = 0.06;
 
 /// How a cell's underline is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -323,6 +342,12 @@ impl Terminal {
             pid,
             size,
             cell: egui::vec2(8.0, 16.0),
+            held: None,
+            last_cell: None,
+            local: false,
+            history: None,
+            history_at: Instant::now() - HISTORY_EVERY,
+            grab: 0.0,
         })
     }
 
@@ -357,7 +382,16 @@ impl Terminal {
         let target = format!("={session}");
         self.tmux(&["switch-client", "-c", &tty, "-t", &target])?;
         self.session = session.to_string();
+        self.history_at = Instant::now() - HISTORY_EVERY;
         Ok(())
+    }
+
+    /// How long the session's history is and where the screen is in it, as tmux says.
+    pub fn history(&self) -> Option<History> {
+        let target = format!("={}:", self.session);
+        let format = "#{history_size},#{scroll_position},#{pane_in_mode}";
+        let out = self.tmux(&["display", "-p", "-t", &target, format]).ok()?;
+        parse_history(&out)
     }
 
     /// Searches the session's history with tmux's copy mode (the screen shows the match).
@@ -410,6 +444,39 @@ impl Terminal {
     }
 
     /// tmux attach ended: the session was killed or this client detached.
+    /// Whether the program in the terminal (tmux) asked for mouse events.
+    pub fn mouse_on(&self) -> bool {
+        let mode = *self.term.lock().mode();
+        mode.intersects(TermMode::MOUSE_MODE) && mode.contains(TermMode::SGR_MOUSE)
+    }
+
+    /// Scrolls the session to POSITION lines up from the live screen (0: the live screen itself), in
+    /// tmux's copy mode; past the oldest line it stops at the oldest.
+    pub fn scroll_to(&self, position: u32) {
+        let target = format!("={}:", self.session);
+        if position == 0 {
+            // Outside copy mode tmux says "not in a mode": nothing to do.
+            let _ = self.tmux(&["send-keys", "-t", &target, "-X", "cancel"]);
+        } else {
+            let _ = self.tmux(&["copy-mode", "-e", "-t", &target]);
+            let line = position.to_string();
+            let _ = self.tmux(&["send-keys", "-t", &target, "-X", "goto-line", &line]);
+        }
+    }
+
+    /// The part of the terminal's rectangle RECT where the text is: without the scroll bar's strip.
+    fn text_area(rect: egui::Rect) -> egui::Rect {
+        egui::Rect::from_min_max(rect.min, egui::pos2(rect.right() - BAR, rect.bottom()))
+    }
+
+    /// The scroll bar's track inside the terminal's rectangle RECT: its right edge.
+    pub fn track(rect: egui::Rect) -> egui::Rect {
+        egui::Rect::from_min_max(
+            egui::pos2(rect.right() - BAR, rect.top() + 2.0),
+            egui::pos2(rect.right(), rect.bottom() - 2.0),
+        )
+    }
+
     pub fn exited(&self) -> bool {
         self.shared.exited.load(Ordering::SeqCst)
     }
@@ -441,8 +508,10 @@ impl Terminal {
             .lock()
             .unwrap()
             .get_or_insert_with(|| ui.ctx().clone());
-        self.resize(fit(rect.size(), cell));
-        self.mouse(ui, &resp, rect.min);
+        self.resize(fit(egui::vec2(rect.width() - BAR, rect.height()), cell));
+        if !self.report_mouse(ui, &resp, rect) {
+            self.mouse(ui, &resp, rect.min);
+        }
         let focused = resp.has_focus();
         if focused {
             // Tab, arrows and Escape belong to the program in the terminal, not to egui's focus moves.
@@ -455,40 +524,154 @@ impl Terminal {
             ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, all));
             self.keyboard(ui);
         }
-        if resp.hovered() {
-            self.wheel(ui, rect, cell);
+        // The wheel also over the scroll bar, which sits on top of the screen.
+        let over = ui
+            .input(|i| i.pointer.hover_pos())
+            .is_some_and(|p| rect.contains(p));
+        let scrolled = over && self.wheel(ui, rect, cell);
+        if scrolled {
+            // Soon, not at once: tmux has to scroll first.
+            self.history_at = Instant::now() - HISTORY_EVERY + HISTORY_AFTER_WHEEL;
         }
+        // A file dragged in from the file manager: on X11 the pointer may not be reported while it is
+        // carried, so an unknown position counts as "here"; a known one must be over the screen.
+        if ui
+            .input(|i| i.pointer.hover_pos())
+            .is_none_or(|p| rect.contains(p))
+        {
+            self.dropped(ui);
+        }
+        if self.history_at.elapsed() >= HISTORY_EVERY {
+            self.history = self.history();
+            self.history_at = Instant::now();
+        }
+        ui.ctx().request_repaint_after(HISTORY_EVERY);
         self.paint(ui, rect, cell, &font, focused);
+        self.scrollbar(ui, rect, resp.id);
         resp
     }
 
     fn keyboard(&mut self, ui: &egui::Ui) {
         for event in ui.input(|i| i.events.clone()) {
-            let modes = {
-                let term = self.term.lock();
-                Modes {
-                    app_cursor: term.mode().contains(TermMode::APP_CURSOR),
-                    bracketed: term.mode().contains(TermMode::BRACKETED_PASTE),
-                    selection: term.selection.is_some(),
+            self.handle(ui, &event);
+        }
+    }
+
+    /// Files dropped on the screen: their paths are typed in, as every terminal does (a screenshot dragged
+    /// into Claude is attached by its path). Pasted as text, so it is marked as a paste when the program asks.
+    fn dropped(&mut self, ui: &egui::Ui) {
+        let paths: Vec<PathBuf> = ui.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
+        let text = dropped_text(&paths);
+        if !text.is_empty() {
+            self.handle(ui, &egui::Event::Paste(text));
+        }
+    }
+
+    /// One event for the program in the terminal: keys, pastes, the copy of a selection.
+    fn handle(&mut self, ui: &egui::Ui, event: &egui::Event) {
+        let modes = {
+            let term = self.term.lock();
+            Modes {
+                app_cursor: term.mode().contains(TermMode::APP_CURSOR),
+                bracketed: term.mode().contains(TermMode::BRACKETED_PASTE),
+                selection: term.selection.is_some(),
+            }
+        };
+        match input(event, modes) {
+            Some(Input::Send(bytes)) => {
+                self.clear_selection();
+                self.send(bytes);
+            }
+            Some(Input::CopySelection) => {
+                if let Some(text) = self.selection_text() {
+                    ui.ctx().copy_text(text);
                 }
-            };
-            match input(&event, modes) {
-                Some(Input::Send(bytes)) => {
-                    self.clear_selection();
-                    self.send(bytes);
-                }
-                Some(Input::CopySelection) => {
-                    if let Some(text) = self.selection_text() {
-                        ui.ctx().copy_text(text);
+                self.clear_selection();
+            }
+            Some(Input::RequestPaste) => ui
+                .ctx()
+                .send_viewport_cmd(egui::ViewportCommand::RequestPaste),
+            None => {}
+        }
+    }
+
+    /// When the program in the terminal asked for the mouse (tmux with `mouse on`, vim, htop, less...) the
+    /// presses, releases and drags go to it as xterm reports them, and the window does not select. Shift
+    /// keeps the window's own selection, as in every terminal. Returns whether the program has the mouse.
+    fn report_mouse(&mut self, ui: &egui::Ui, resp: &egui::Response, rect: egui::Rect) -> bool {
+        let mode = *self.term.lock().mode();
+        if !self.mouse_on() {
+            self.held = None;
+            self.local = false;
+            return false;
+        }
+        let text = Self::text_area(rect);
+        let drag = mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION);
+        let motion = mode.contains(TermMode::MOUSE_MOTION);
+        let mut local = self.local;
+        for event in ui.input(|i| i.events.clone()) {
+            match event {
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed: true,
+                    modifiers,
+                } if resp.contains_pointer() && text.contains(pos) => {
+                    if modifiers.shift {
+                        local = true;
+                        self.local = true;
+                        continue;
                     }
-                    self.clear_selection();
+                    resp.request_focus();
+                    let code = button_code(button);
+                    let cell = cell_at(pos, rect.min, self.cell, self.size);
+                    self.held = Some(code);
+                    self.last_cell = Some(cell);
+                    self.send(report(code, modifiers, false, cell));
                 }
-                Some(Input::RequestPaste) => ui
-                    .ctx()
-                    .send_viewport_cmd(egui::ViewportCommand::RequestPaste),
-                None => {}
+                egui::Event::PointerButton {
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    ..
+                } if self.local => {
+                    // The end of the selection the window itself made.
+                    self.local = false;
+                }
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed: false,
+                    modifiers,
+                } if self.held == Some(button_code(button)) => {
+                    let cell = cell_at(pos, rect.min, self.cell, self.size);
+                    self.held = None;
+                    self.send(report(button_code(button), modifiers, true, cell));
+                }
+                egui::Event::PointerMoved(pos) if drag => {
+                    let cell = cell_at(pos, rect.min, self.cell, self.size);
+                    if self.last_cell == Some(cell) {
+                        continue;
+                    }
+                    // A drag reports the held button; plain motion only when the program asked for all of it.
+                    let code = match self.held {
+                        Some(code) => code,
+                        None if motion && text.contains(pos) => 3,
+                        None => continue,
+                    };
+                    self.last_cell = Some(cell);
+                    self.send(report(code + 32, ui.input(|i| i.modifiers), false, cell));
+                }
+                _ => {}
             }
         }
+        // A press with Shift is the window's own selection, even with the program having the mouse.
+        !local
     }
 
     /// A click takes the keyboard; a drag selects, a double click selects a word.
@@ -517,7 +700,7 @@ impl Terminal {
     }
 
     /// The wheel scrolls tmux's history (its mouse mode: brasa's tmux.conf turns it on).
-    fn wheel(&self, ui: &egui::Ui, rect: egui::Rect, cell: egui::Vec2) {
+    fn wheel(&self, ui: &egui::Ui, rect: egui::Rect, cell: egui::Vec2) -> bool {
         let rows = self.size.1 as f32;
         let (dy, pos) = ui.input(|i| {
             let lines = i.events.iter().map(|e| match e {
@@ -530,20 +713,94 @@ impl Terminal {
             });
             (lines.sum::<f32>(), i.pointer.hover_pos())
         });
-        let mode = *self.term.lock().mode();
-        if dy == 0.0
-            || !mode.intersects(TermMode::MOUSE_MODE)
-            || !mode.contains(TermMode::SGR_MOUSE)
-        {
-            return;
+        if dy == 0.0 {
+            return false;
+        }
+        let lines = (dy.abs().round() as u32).clamp(1, 10);
+        if !self.mouse_on() {
+            // tmux without "set -g mouse on" never asked for mouse events: the window scrolls its history
+            // itself, in copy mode (-e: it ends by itself at the bottom).
+            self.scroll_history(dy > 0.0, lines);
+            return true;
         }
         let at = pos.unwrap_or(rect.min) - rect.min;
-        let col = (at.x / cell.x) as u32 + 1;
-        let row = (at.y / cell.y) as u32 + 1;
+        // Over the scroll bar or the margin the pointer is past the text: tmux ignores a spot outside its pane.
+        let col = ((at.x / cell.x).max(0.0) as u32 + 1).min(self.size.0 as u32);
+        let row = ((at.y / cell.y).max(0.0) as u32 + 1).min(self.size.1 as u32);
         let button = if dy > 0.0 { 64 } else { 65 };
-        let lines = (dy.abs().round() as u32).clamp(1, 10);
         let event = format!("\x1b[<{button};{col};{row}M").repeat(lines as usize);
         self.send(event.into_bytes());
+        true
+    }
+
+    /// The scroll bar on the right edge, as in VS Code: the thumb is where the screen is in tmux's history,
+    /// brighter under the pointer; drag it, or click the track to go there. Shown only when there is a
+    /// history to scroll.
+    fn scrollbar(&mut self, ui: &egui::Ui, rect: egui::Rect, id: egui::Id) {
+        let rows = self.size.1;
+        let Some(hist) = self.history else {
+            return;
+        };
+        let Some((top, len)) = thumb(&hist, rows) else {
+            return;
+        };
+        let track = Self::track(rect);
+        let bar = ui.interact(track, id.with("scrollbar"), egui::Sense::click_and_drag());
+        let at = |p: egui::Pos2| (p.y - track.top()) / track.height();
+        if bar.drag_started() || bar.clicked() {
+            // Grabbing the thumb keeps the spot grabbed; the track elsewhere centres the thumb on the pointer.
+            let origin = ui.input(|i| i.pointer.press_origin());
+            if let Some(f) = origin.or(bar.interact_pointer_pos()).map(at) {
+                self.grab = if (top..=top + len).contains(&f) {
+                    f - top
+                } else {
+                    len / 2.0
+                };
+            }
+        }
+        let pressed = bar.dragged() || bar.drag_started() || bar.clicked();
+        if pressed && let Some(p) = bar.interact_pointer_pos() {
+            let want = position_at(&hist, rows, at(p) - self.grab);
+            if want != hist.position {
+                self.scroll_to(want);
+                self.history = Some(History {
+                    position: want,
+                    ..hist
+                });
+            }
+        }
+        if bar.drag_stopped() || bar.clicked() {
+            self.history_at = Instant::now() - HISTORY_EVERY + HISTORY_AFTER_WHEEL;
+        }
+        let (top, len) = self
+            .history
+            .and_then(|h| thumb(&h, rows))
+            .unwrap_or((top, len));
+        let (track_alpha, thumb_alpha) = match (bar.dragged(), bar.hovered()) {
+            (true, _) => (24, 170),
+            (_, true) => (20, 120),
+            _ => (8, 70),
+        };
+        let p = ui.painter_at(rect);
+        p.rect_filled(track, 0.0, Color32::from_white_alpha(track_alpha));
+        let h = track.height();
+        let thumb = egui::Rect::from_min_max(
+            egui::pos2(track.left() + 2.0, track.top() + top * h),
+            egui::pos2(track.right() - 2.0, track.top() + (top + len) * h),
+        );
+        p.rect_filled(thumb, 3.0, Color32::from_white_alpha(thumb_alpha));
+    }
+
+    /// Scrolls the session's history LINES up or down with tmux's copy mode.
+    fn scroll_history(&self, up: bool, lines: u32) {
+        let target = format!("={}:", self.session);
+        let n = lines.to_string();
+        if up {
+            let _ = self.tmux(&["copy-mode", "-e", "-t", &target]);
+        }
+        // Down, outside copy mode: tmux says "not in a mode", which is nothing to do.
+        let command = if up { "scroll-up" } else { "scroll-down" };
+        let _ = self.tmux(&["send-keys", "-t", &target, "-X", "-N", &n, command]);
     }
 
     /// Runs of cells with the same colors are drawn as one text, each placed at its own column.
@@ -720,41 +977,74 @@ fn paste(text: &str, bracketed: bool) -> Vec<u8> {
     }
 }
 
+/// How xterm writes the keys that carry a modifier: the final letter of `CSI 1 ; P X` (cursor keys, Home,
+/// End, F1 to F4) or the number of `CSI N ; P ~` (the editing keys and F5 to F12).
+enum Seq {
+    Letter(char),
+    Tilde(u8),
+}
+
+fn sequence(key: Key) -> Option<Seq> {
+    Some(match key {
+        Key::ArrowUp => Seq::Letter('A'),
+        Key::ArrowDown => Seq::Letter('B'),
+        Key::ArrowRight => Seq::Letter('C'),
+        Key::ArrowLeft => Seq::Letter('D'),
+        Key::Home => Seq::Letter('H'),
+        Key::End => Seq::Letter('F'),
+        Key::F1 => Seq::Letter('P'),
+        Key::F2 => Seq::Letter('Q'),
+        Key::F3 => Seq::Letter('R'),
+        Key::F4 => Seq::Letter('S'),
+        Key::Insert => Seq::Tilde(2),
+        Key::Delete => Seq::Tilde(3),
+        Key::PageUp => Seq::Tilde(5),
+        Key::PageDown => Seq::Tilde(6),
+        Key::F5 => Seq::Tilde(15),
+        Key::F6 => Seq::Tilde(17),
+        Key::F7 => Seq::Tilde(18),
+        Key::F8 => Seq::Tilde(19),
+        Key::F9 => Seq::Tilde(20),
+        Key::F10 => Seq::Tilde(21),
+        Key::F11 => Seq::Tilde(23),
+        Key::F12 => Seq::Tilde(24),
+        _ => return None,
+    })
+}
+
 fn key_bytes(key: Key, m: Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
-    let arrow = |c: char| {
-        let lead = if app_cursor { 'O' } else { '[' };
-        format!("\x1b{lead}{c}").into_bytes()
-    };
-    let seq = |s: &str| Some(s.as_bytes().to_vec());
+    if let Some(seq) = sequence(key) {
+        // The modifier parameter: 1 + shift + 2 alt + 4 ctrl. Alt is part of it, not an ESC in front.
+        let param = 1 + m.shift as u8 + 2 * m.alt as u8 + 4 * m.ctrl as u8;
+        let text = match (seq, param) {
+            (Seq::Letter(c), 1) if matches!(key, Key::F1 | Key::F2 | Key::F3 | Key::F4) => {
+                format!("\x1bO{c}")
+            }
+            (Seq::Letter(c), 1) if app_cursor && !matches!(key, Key::Home | Key::End) => {
+                format!("\x1bO{c}")
+            }
+            (Seq::Letter(c), 1) => format!("\x1b[{c}"),
+            (Seq::Letter(c), p) => format!("\x1b[1;{p}{c}"),
+            (Seq::Tilde(n), 1) => format!("\x1b[{n}~"),
+            (Seq::Tilde(n), p) => format!("\x1b[{n};{p}~"),
+        };
+        return Some(text.into_bytes());
+    }
     let bytes = match key {
         Key::Enter => vec![b'\r'],
+        Key::Backspace if m.ctrl => vec![0x08],
         Key::Backspace => vec![0x7f],
         Key::Tab if m.shift => b"\x1b[Z".to_vec(),
         Key::Tab => vec![b'\t'],
         Key::Escape => vec![0x1b],
-        Key::ArrowUp => arrow('A'),
-        Key::ArrowDown => arrow('B'),
-        Key::ArrowRight => arrow('C'),
-        Key::ArrowLeft => arrow('D'),
-        Key::Home => return seq("\x1b[H"),
-        Key::End => return seq("\x1b[F"),
-        Key::Insert => return seq("\x1b[2~"),
-        Key::Delete => return seq("\x1b[3~"),
-        Key::PageUp => return seq("\x1b[5~"),
-        Key::PageDown => return seq("\x1b[6~"),
-        Key::F1 => return seq("\x1bOP"),
-        Key::F2 => return seq("\x1bOQ"),
-        Key::F3 => return seq("\x1bOR"),
-        Key::F4 => return seq("\x1bOS"),
-        Key::F5 => return seq("\x1b[15~"),
-        Key::F6 => return seq("\x1b[17~"),
-        Key::F7 => return seq("\x1b[18~"),
-        Key::F8 => return seq("\x1b[19~"),
-        Key::F9 => return seq("\x1b[20~"),
-        Key::F10 => return seq("\x1b[21~"),
-        Key::F11 => return seq("\x1b[23~"),
-        Key::F12 => return seq("\x1b[24~"),
         Key::Space if m.ctrl => vec![0x00],
+        // Ctrl with a symbol, as on a terminal keyboard: Ctrl+[ is Escape, Ctrl+/ and Ctrl+- are 0x1f.
+        Key::Num2 if m.ctrl => vec![0x00],
+        Key::OpenBracket if m.ctrl => vec![0x1b],
+        Key::Backslash if m.ctrl => vec![0x1c],
+        Key::CloseBracket if m.ctrl => vec![0x1d],
+        Key::Num6 if m.ctrl => vec![0x1e],
+        Key::Minus | Key::Slash if m.ctrl => vec![0x1f],
         _ => {
             // Ctrl and Alt with a letter; a letter alone arrives as a Text event.
             let letter = letter(key)?;
@@ -777,6 +1067,31 @@ fn key_bytes(key: Key, m: Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
     } else {
         bytes
     })
+}
+
+/// The xterm code of a mouse button: left 0, middle 1, right 2 (other buttons count as the left one).
+fn button_code(button: egui::PointerButton) -> u8 {
+    match button {
+        egui::PointerButton::Middle => 1,
+        egui::PointerButton::Secondary => 2,
+        _ => 0,
+    }
+}
+
+/// The 1-based cell (column, row) under POS in a terminal drawn from ORIGIN, the nearest one if POS is outside.
+fn cell_at(pos: egui::Pos2, origin: egui::Pos2, cell: egui::Vec2, size: (u16, u16)) -> (u32, u32) {
+    let at = pos - origin;
+    let col = ((at.x / cell.x).max(0.0) as u32 + 1).min(size.0 as u32);
+    let row = ((at.y / cell.y).max(0.0) as u32 + 1).min(size.1 as u32);
+    (col, row)
+}
+
+/// The SGR mouse report of xterm: `CSI < code ; col ; row M` for a press or motion, `m` for a release; the
+/// code is the button (plus 32 for motion) plus 4 for Shift, 8 for Alt and 16 for Ctrl.
+fn report(code: u8, m: Modifiers, release: bool, (col, row): (u32, u32)) -> Vec<u8> {
+    let code = code + 4 * m.shift as u8 + 8 * m.alt as u8 + 16 * m.ctrl as u8;
+    let end = if release { 'm' } else { 'M' };
+    format!("\x1b[<{code};{col};{row}{end}").into_bytes()
 }
 
 /// The lowercase ASCII letter of KEY, if it is one.
@@ -854,12 +1169,78 @@ pub fn point_at(
 }
 
 /// How many columns and rows of CELL fit in SIZE (at least 2 columns and 1 row).
+/// PATH as a shell reads it: bare when nothing in it needs care, else in single quotes (a quote in it
+/// as '\''), so no name can run anything or split in two.
+pub fn quote_path(path: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_-./+,:@%=".contains(c);
+    if !path.is_empty() && path.chars().all(plain) {
+        return path.to_string();
+    }
+    format!("'{}'", path.replace('\'', "'\\''"))
+}
+
+/// What dropping FILES types in: each path quoted and followed by a space, so the next thing typed or
+/// dropped does not stick to it.
+pub fn dropped_text(files: &[PathBuf]) -> String {
+    files
+        .iter()
+        .map(|f| format!("{} ", quote_path(&f.to_string_lossy())))
+        .collect()
+}
+
 pub fn fit(size: egui::Vec2, cell: egui::Vec2) -> (u16, u16) {
     let count = |space: f32, step: f32, least: u16| {
         let n = (space / step.max(1.0)).floor();
         (n.clamp(0.0, u16::MAX as f32) as u16).max(least)
     };
     (count(size.x, cell.x, 2), count(size.y, cell.y, 1))
+}
+
+/// How long tmux's history of a pane is, and how many lines up from the live screen the view is.
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub struct History {
+    pub size: u32,
+    pub position: u32,
+}
+
+/// Reads "history_size,scroll_position,pane_in_mode" as tmux prints it (the position is empty outside
+/// copy mode: the live screen, 0).
+pub fn parse_history(out: &str) -> Option<History> {
+    let mut fields = out.trim().split(',');
+    let size = fields.next()?.parse().ok()?;
+    let position = match fields.next()? {
+        "" => 0,
+        n => n.parse().ok()?,
+    };
+    Some(History { size, position })
+}
+
+/// The thumb's length as a fraction of the track: as long as the screen is of the whole text, but never
+/// too small to see and to hit.
+fn thumb_len(h: &History, rows: u16) -> f32 {
+    (rows as f32 / (h.size as f32 + rows as f32)).max(MIN_THUMB)
+}
+
+/// The bar's thumb as fractions of the track, (top, length): as long as the screen is of the whole text,
+/// at the bottom on the live screen and at the top at the oldest line. None with no history.
+pub fn thumb(h: &History, rows: u16) -> Option<(f32, f32)> {
+    if h.size == 0 {
+        return None;
+    }
+    let len = thumb_len(h, rows);
+    let up = h.position.min(h.size) as f32 / h.size as f32;
+    Some(((1.0 - len) * (1.0 - up), len))
+}
+
+/// The inverse of `thumb`: how many lines up from the live screen the view is when the thumb's top is at
+/// TOP (a fraction of the track; outside it, the nearest end).
+pub fn position_at(h: &History, rows: u16, top: f32) -> u32 {
+    if h.size == 0 {
+        return 0;
+    }
+    let room = 1.0 - thumb_len(h, rows);
+    let up = 1.0 - (top / room).clamp(0.0, 1.0);
+    (up * h.size as f32).round() as u32
 }
 
 #[cfg(test)]
@@ -1048,6 +1429,330 @@ mod tests {
         t.search(&Search::Stop).unwrap();
     }
 
+    /// A file the desktop dropped on the window.
+    #[derive(Debug)]
+    struct Dropped(PathBuf);
+
+    impl egui::DroppedFile for Dropped {
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            Err("not read here".into())
+        }
+    }
+
+    #[test]
+    fn a_dropped_path_is_quoted_as_a_terminal_does() {
+        assert_eq!(quote_path("/home/u/pic.png"), "/home/u/pic.png");
+        assert_eq!(
+            quote_path("/home/u/Screenshot from 2026-12-07 20-45-46.png"),
+            "'/home/u/Screenshot from 2026-12-07 20-45-46.png'"
+        );
+        assert_eq!(quote_path("/tmp/it's.png"), "'/tmp/it'\\''s.png'");
+        // Nothing in a name can run: the shell reads it all inside the quotes.
+        assert_eq!(quote_path("/tmp/a;rm -rf x"), "'/tmp/a;rm -rf x'");
+        assert_eq!(quote_path("/tmp/$(id).png"), "'/tmp/$(id).png'");
+        assert_eq!(quote_path("/tmp/`id`"), "'/tmp/`id`'");
+        assert_eq!(quote_path(""), "''");
+    }
+
+    #[test]
+    fn dropped_files_become_their_paths_with_a_space_after_each() {
+        let paths = [PathBuf::from("/a/b.png"), PathBuf::from("/c d/e.png")];
+        assert_eq!(dropped_text(&paths), "/a/b.png '/c d/e.png' ");
+        assert_eq!(dropped_text(&[]), "");
+    }
+
+    #[test]
+    fn a_file_dropped_on_the_screen_types_its_path() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable;
+        let s = Server::new("drop");
+        s.session("one", "hello-from-one");
+        let t = Terminal::attach("one", &s.env, (80, 24), None).unwrap();
+        until("the session's screen", &t, |x| {
+            x.starts_with("hello-from-one")
+        });
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(640.0, 400.0))
+            .build_ui_state(|ui, t: &mut Terminal| _ = t.show(ui, "Terminal"), t);
+        h.step();
+        let r = h.get_by_label("Terminal").rect();
+        h.hover_at(r.center());
+        h.step();
+        h.input_mut()
+            .dropped_files
+            .push(Arc::new(Dropped(PathBuf::from(
+                "/tmp/Screenshot from 2026.png",
+            ))));
+        h.step();
+        until("the path on the screen", h.state(), |x| {
+            x.contains("'/tmp/Screenshot from 2026.png'")
+        });
+    }
+
+    #[test]
+    fn reads_the_history_position_tmux_prints() {
+        // history_size, scroll_position (empty outside copy mode), pane_in_mode
+        assert_eq!(
+            parse_history("120,,0\n"),
+            Some(History {
+                size: 120,
+                position: 0
+            })
+        );
+        assert_eq!(
+            parse_history("120,30,1"),
+            Some(History {
+                size: 120,
+                position: 30
+            })
+        );
+        assert_eq!(parse_history(""), None);
+        assert_eq!(parse_history("no,thing"), None);
+    }
+
+    #[test]
+    fn the_thumb_is_where_the_screen_is_in_the_history() {
+        let at = |size, position, rows| thumb(&History { size, position }, rows);
+        // Nothing to scroll: no bar.
+        assert_eq!(at(0, 0, 24), None);
+        // At the bottom (the live screen): the thumb touches the bottom, 24 of 124 lines tall.
+        let (top, len) = at(100, 0, 24).unwrap();
+        assert!((len - 24.0 / 124.0).abs() < 1e-6);
+        assert!((top + len - 1.0).abs() < 1e-6);
+        // At the very top of the history: the thumb touches the top.
+        let (top, _) = at(100, 100, 24).unwrap();
+        assert!(top.abs() < 1e-6);
+        // In between it moves up as the position grows.
+        let (a, _) = at(100, 20, 24).unwrap();
+        let (b, _) = at(100, 60, 24).unwrap();
+        assert!(b < a);
+        // A position past the history (tmux counts differently at times) stays on the track.
+        let (top, len) = at(100, 500, 24).unwrap();
+        assert!(top >= 0.0 && top + len <= 1.0 + 1e-6);
+        // Huge history: the thumb stays big enough to see and to hit.
+        let (_, len) = at(1_000_000, 0, 24).unwrap();
+        assert!(len >= MIN_THUMB);
+    }
+
+    /// The tmux scroll position of the session's pane: (in copy mode, lines up from the bottom).
+    fn scrolled(s: &Server) -> (bool, u32) {
+        let out = s.tmux(&[
+            "display",
+            "-p",
+            "-t",
+            "=one:",
+            "#{pane_in_mode} #{scroll_position}",
+        ]);
+        let mut f = out.split_whitespace();
+        let in_mode = f.next() == Some("1");
+        (in_mode, f.next().and_then(|n| n.parse().ok()).unwrap_or(0))
+    }
+
+    fn wheel_event(lines: f32) -> Event {
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, lines),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn dragging_the_thumb_maps_back_to_a_position_in_the_history() {
+        let h = |size, position| History { size, position };
+        for (size, position) in [(100, 0), (100, 100), (100, 37), (5000, 1234), (1, 1)] {
+            let hist = h(size, position);
+            let (top, _) = thumb(&hist, 24).unwrap();
+            assert_eq!(position_at(&hist, 24, top), position, "round trip {hist:?}");
+        }
+        // Past either end of the track stays on it.
+        assert_eq!(
+            position_at(&h(100, 0), 24, -0.5),
+            100,
+            "above the track: the oldest line"
+        );
+        assert_eq!(
+            position_at(&h(100, 0), 24, 2.0),
+            0,
+            "below it: the live screen"
+        );
+        assert_eq!(position_at(&h(0, 0), 24, 0.5), 0, "nothing to scroll");
+    }
+
+    #[test]
+    fn the_session_scrolls_to_a_line_of_its_history() {
+        let s = Server::new("scroll-to");
+        s.session("one", "hello-from-one");
+        let t = Terminal::attach("one", &s.env, (80, 24), None).unwrap();
+        until("the session's screen", &t, |x| x.contains("hello-from-one"));
+        t.send(b"seq 1 200\r".to_vec());
+        until("the output", &t, |x| x.contains("200"));
+        t.scroll_to(50);
+        assert_eq!(scrolled(&s), (true, 50));
+        t.scroll_to(120);
+        assert_eq!(scrolled(&s), (true, 120));
+        // The live screen: copy mode ends.
+        t.scroll_to(0);
+        assert_eq!(scrolled(&s), (false, 0));
+        // Past the oldest line it stops at the oldest.
+        t.scroll_to(1_000_000);
+        let (in_mode, up) = scrolled(&s);
+        assert!(in_mode && up > 100 && up < 1_000_000, "{up}");
+    }
+
+    /// A window on the terminal of a session with 200 lines printed, after the first frame that reads the history.
+    fn scrolled_window(s: &Server) -> egui_kittest::Harness<'static, Terminal> {
+        use egui_kittest::Harness;
+        let t = Terminal::attach("one", &s.env, (80, 24), None).unwrap();
+        until("the session's screen", &t, |x| x.contains("hello-from-one"));
+        t.send(b"seq 1 200\r".to_vec());
+        until("the output", &t, |x| x.contains("200"));
+        if s.tmux(&["show", "-gv", "mouse"]).trim() == "on" {
+            let start = Instant::now();
+            while !t.mouse_on() {
+                assert!(start.elapsed() < Duration::from_secs(10), "no mouse mode");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(640.0, 400.0))
+            .build_ui_state(|ui, t: &mut Terminal| _ = t.show(ui, "Terminal"), t);
+        h.step();
+        h.step();
+        h
+    }
+
+    /// The bar's track, at the right edge of the terminal's rectangle.
+    fn track_of(h: &egui_kittest::Harness<'static, Terminal>) -> egui::Rect {
+        use egui_kittest::kittest::Queryable;
+        let r = h.get_by_label("Terminal").rect();
+        Terminal::track(r)
+    }
+
+    #[test]
+    fn dragging_the_thumb_scrolls_the_history() {
+        let s = Server::new("bar-drag");
+        s.session("one", "hello-from-one");
+        let mut h = scrolled_window(&s);
+        let track = track_of(&h);
+        let (top, len) = thumb(&h.state().history.unwrap(), h.state().size.1).unwrap();
+        // At the bottom: the thumb touches the end of the track. Grab its middle and pull to the top.
+        let grab = egui::pos2(
+            track.center().x,
+            track.top() + (top + len / 2.0) * track.height(),
+        );
+        h.hover_at(grab);
+        h.step();
+        h.drag_at(grab);
+        h.step();
+        for y in [0.6, 0.3, 0.0] {
+            h.hover_at(egui::pos2(
+                track.center().x,
+                track.top() + y * track.height(),
+            ));
+            h.step();
+        }
+        h.drop_at(egui::pos2(track.center().x, track.top()));
+        h.step();
+        let (in_mode, up) = scrolled(&s);
+        let size = h.state().history.unwrap().size;
+        assert!(
+            in_mode && up + 3 >= size,
+            "at the top of the history: {up} of {size}"
+        );
+        // The drag did not select text in the terminal.
+        assert_eq!(h.state().selection_text(), None);
+    }
+
+    #[test]
+    fn clicking_the_track_jumps_there() {
+        let s = Server::new("bar-click");
+        s.session("one", "hello-from-one");
+        let mut h = scrolled_window(&s);
+        let track = track_of(&h);
+        // A click in the upper part of the track, away from the thumb (it is at the bottom).
+        let at = egui::pos2(track.center().x, track.top() + 0.2 * track.height());
+        h.hover_at(at);
+        h.step();
+        h.drag_at(at);
+        h.step();
+        h.drop_at(at);
+        h.step();
+        let (in_mode, up) = scrolled(&s);
+        let size = h.state().history.unwrap().size;
+        assert!(in_mode && up > size / 2, "jumped up: {up} of {size}");
+    }
+
+    #[test]
+    fn the_wheel_scrolls_history_even_when_tmux_has_the_mouse_off() {
+        let s = Server::new("wheel-off");
+        s.session("one", "hello-from-one");
+        let mut h = scrolled_window(&s);
+        assert!(!h.state().mouse_on());
+        let track = track_of(&h);
+        h.hover_at(egui::pos2(track.left() - 100.0, track.center().y));
+        h.step();
+        h.event(wheel_event(3.0));
+        h.step();
+        let (in_mode, up) = scrolled(&s);
+        assert!(
+            in_mode && up > 0,
+            "up: in copy mode {in_mode}, {up} lines up"
+        );
+        // And back down, to the bottom, where copy mode ends by itself.
+        for _ in 0..2 {
+            h.event(wheel_event(-30.0));
+            h.step();
+        }
+        assert_eq!(scrolled(&s), (false, 0), "back at the bottom");
+    }
+
+    #[test]
+    fn the_wheel_over_the_bar_scrolls_too() {
+        let s = Server::new("bar-wheel");
+        s.session("one", "hello-from-one");
+        s.tmux(&["set", "-g", "mouse", "on"]);
+        let mut h = scrolled_window(&s);
+        let track = track_of(&h);
+        h.hover_at(track.center());
+        h.step();
+        h.event(wheel_event(3.0));
+        h.step();
+        // tmux handles the mouse event on its own time.
+        let start = Instant::now();
+        while scrolled(&s).1 == 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the wheel over the bar did not scroll"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn the_history_comes_from_tmux() {
+        let s = Server::new("history");
+        s.session("one", "hello-from-one");
+        let t = Terminal::attach("one", &s.env, (80, 24), None).unwrap();
+        until("the session's screen", &t, |x| x.contains("hello-from-one"));
+        // A short screen has nothing above it.
+        assert_eq!(t.history().unwrap().size, 0);
+        t.send(b"seq 1 200\r".to_vec());
+        until("the output", &t, |x| x.contains("200"));
+        let h = t.history().unwrap();
+        assert!(h.size > 100, "history of {} lines", h.size);
+        assert_eq!(h.position, 0, "on the live screen");
+        // The top of the history, in copy mode: the position is all of it.
+        s.tmux(&["copy-mode", "-t", "=one:"]);
+        s.tmux(&["send-keys", "-t", "=one:", "-X", "history-top"]);
+        let h = t.history().unwrap();
+        assert_eq!(h.position, h.size);
+    }
+
     #[test]
     fn knows_when_tmux_attach_ended() {
         let s = Server::new("exit");
@@ -1208,6 +1913,250 @@ mod tests {
             modifiers: Modifiers::NONE,
         };
         assert_eq!(sent(up), None);
+    }
+
+    #[test]
+    fn modified_cursor_and_editing_keys_carry_the_modifier_as_xterm_does() {
+        let m = |shift, alt, ctrl| Modifiers {
+            shift,
+            alt,
+            ctrl,
+            ..Modifiers::NONE
+        };
+        // The parameter is 1 + shift + 2 alt + 4 ctrl.
+        let cases = [
+            (Key::ArrowRight, m(false, false, true), "\x1b[1;5C"),
+            (Key::ArrowLeft, m(false, false, true), "\x1b[1;5D"),
+            (Key::ArrowLeft, m(false, true, false), "\x1b[1;3D"),
+            (Key::ArrowUp, m(true, false, false), "\x1b[1;2A"),
+            (Key::ArrowDown, m(true, true, true), "\x1b[1;8B"),
+            (Key::Home, m(false, false, true), "\x1b[1;5H"),
+            (Key::End, m(true, false, false), "\x1b[1;2F"),
+            (Key::Delete, m(false, false, true), "\x1b[3;5~"),
+            (Key::PageUp, m(false, true, false), "\x1b[5;3~"),
+            (Key::PageDown, m(true, false, false), "\x1b[6;2~"),
+            (Key::F1, m(false, false, true), "\x1b[1;5P"),
+            (Key::F4, m(true, false, false), "\x1b[1;2S"),
+            (Key::F5, m(false, false, true), "\x1b[15;5~"),
+            (Key::F12, m(true, false, false), "\x1b[24;2~"),
+        ];
+        for (k, mods, want) in cases {
+            assert_eq!(sent(key(k, mods)), Some(want.into()), "{k:?} {mods:?}");
+        }
+        // With the application cursor mode a modified arrow still uses the "[" form.
+        let up = key(Key::ArrowUp, m(false, false, true));
+        let app = Modes {
+            app_cursor: true,
+            bracketed: false,
+            selection: false,
+        };
+        assert_eq!(bytes(input(&up, app)), Some(b"\x1b[1;5A".to_vec()));
+    }
+
+    #[test]
+    fn ctrl_with_symbols_and_alt_with_backspace() {
+        let ctrl = Modifiers::CTRL;
+        let cases = [
+            (Key::OpenBracket, 0x1b),
+            (Key::Backslash, 0x1c),
+            (Key::CloseBracket, 0x1d),
+            (Key::Num6, 0x1e),
+            (Key::Minus, 0x1f),
+            (Key::Slash, 0x1f),
+            (Key::Num2, 0x00),
+            (Key::Backspace, 0x08),
+        ];
+        for (k, want) in cases {
+            assert_eq!(sent(key(k, ctrl)), Some(vec![want]), "ctrl {k:?}");
+        }
+        assert_eq!(
+            sent(key(Key::Backspace, Modifiers::ALT)),
+            Some(vec![0x1b, 0x7f])
+        );
+        assert_eq!(
+            sent(key(Key::Enter, Modifiers::ALT)),
+            Some(vec![0x1b, b'\r'])
+        );
+        // Without Ctrl these keys arrive as text.
+        assert_eq!(sent(key(Key::Minus, Modifiers::NONE)), None);
+    }
+
+    #[test]
+    fn mouse_reports_follow_xterm_sgr() {
+        let none = Modifiers::NONE;
+        // Button, column, row (1-based), press or release.
+        assert_eq!(report(0, none, false, (5, 3)), b"\x1b[<0;5;3M");
+        assert_eq!(report(0, none, true, (5, 3)), b"\x1b[<0;5;3m");
+        assert_eq!(report(1, none, false, (1, 1)), b"\x1b[<1;1;1M");
+        assert_eq!(report(2, none, false, (80, 24)), b"\x1b[<2;80;24M");
+        // Shift adds 4, Alt 8, Ctrl 16; motion adds 32.
+        assert_eq!(report(0, Modifiers::CTRL, false, (2, 2)), b"\x1b[<16;2;2M");
+        let sa = Modifiers {
+            shift: true,
+            alt: true,
+            ..none
+        };
+        assert_eq!(report(0, sa, false, (2, 2)), b"\x1b[<12;2;2M");
+        assert_eq!(report(32, none, false, (2, 2)), b"\x1b[<32;2;2M");
+        assert_eq!(report(35, none, false, (2, 2)), b"\x1b[<35;2;2M");
+    }
+
+    #[test]
+    fn a_pointer_position_is_a_cell_inside_the_text() {
+        let origin = egui::pos2(10.0, 20.0);
+        let cell = egui::vec2(8.0, 16.0);
+        assert_eq!(
+            cell_at(egui::pos2(10.0, 20.0), origin, cell, (80, 24)),
+            (1, 1)
+        );
+        assert_eq!(
+            cell_at(egui::pos2(26.5, 52.5), origin, cell, (80, 24)),
+            (3, 3)
+        );
+        // Outside, as when a drag leaves the window: the nearest cell.
+        assert_eq!(
+            cell_at(egui::pos2(0.0, 0.0), origin, cell, (80, 24)),
+            (1, 1)
+        );
+        assert_eq!(
+            cell_at(egui::pos2(9999.0, 9999.0), origin, cell, (80, 24)),
+            (80, 24)
+        );
+    }
+
+    /// A session whose program asked for the mouse (press, release and drag, SGR) and echoes what it gets.
+    fn mouse_window(s: &Server) -> egui_kittest::Harness<'static, Terminal> {
+        use egui_kittest::Harness;
+        s.tmux(&["set", "-g", "mouse", "on"]);
+        let t = Terminal::attach("one", &s.env, (80, 24), None).unwrap();
+        until("the session's screen", &t, |x| x.contains("hello-from-one"));
+        t.send(b"printf '\\033[?1002h\\033[?1006h'; cat -v\r".to_vec());
+        let start = Instant::now();
+        while !t.mouse_on() {
+            assert!(start.elapsed() < Duration::from_secs(10), "no mouse mode");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(640.0, 400.0))
+            .build_ui_state(|ui, t: &mut Terminal| _ = t.show(ui, "Terminal"), t);
+        h.step();
+        h.step();
+        h
+    }
+
+    fn cell_center(h: &egui_kittest::Harness<'static, Terminal>, col: u16, row: u16) -> egui::Pos2 {
+        use egui_kittest::kittest::Queryable;
+        let r = h.get_by_label("Terminal").rect();
+        let c = h.state().cell;
+        r.min + egui::vec2((col as f32 - 0.5) * c.x, (row as f32 - 0.5) * c.y)
+    }
+
+    #[test]
+    fn a_click_reaches_the_program_that_asked_for_the_mouse() {
+        let s = Server::new("mouse-click");
+        s.session("one", "hello-from-one");
+        let mut h = mouse_window(&s);
+        let at = cell_center(&h, 12, 7);
+        h.hover_at(at);
+        h.step();
+        h.drag_at(at);
+        h.step();
+        h.drop_at(at);
+        h.step();
+        until("the press and the release", h.state(), |x| {
+            x.contains("^[[<0;12;7M") && x.contains("^[[<0;12;7m")
+        });
+        // Nothing was selected in the window: the program has the mouse.
+        assert_eq!(h.state().selection_text(), None);
+    }
+
+    #[test]
+    fn a_drag_is_reported_as_motion_with_the_button_down() {
+        let s = Server::new("mouse-drag");
+        s.session("one", "hello-from-one");
+        let mut h = mouse_window(&s);
+        let from = cell_center(&h, 4, 5);
+        h.hover_at(from);
+        h.step();
+        h.drag_at(from);
+        h.step();
+        for col in [6, 8, 10] {
+            h.hover_at(cell_center(&h, col, 5));
+            h.step();
+        }
+        h.drop_at(cell_center(&h, 10, 5));
+        h.step();
+        until("the drag", h.state(), |x| {
+            x.contains("^[[<0;4;5M") && x.contains("^[[<32;10;5M") && x.contains("^[[<0;10;5m")
+        });
+    }
+
+    #[test]
+    fn a_click_on_the_scroll_bar_strip_does_not_reach_the_program() {
+        let s = Server::new("mouse-bar");
+        s.session("one", "hello-from-one");
+        let mut h = mouse_window(&s);
+        // The strip at the right edge, where the scroll bar sits.
+        let strip = {
+            use egui_kittest::kittest::Queryable;
+            Terminal::track(h.get_by_label("Terminal").rect()).center()
+        };
+        h.hover_at(strip);
+        h.step();
+        h.drag_at(strip);
+        h.step();
+        h.drop_at(strip);
+        h.step();
+        // Then a click in the text, so there is a report to wait for: the strip's would have come first.
+        let at = cell_center(&h, 5, 5);
+        h.hover_at(at);
+        h.step();
+        h.drag_at(at);
+        h.step();
+        h.drop_at(at);
+        h.step();
+        until("the click in the text", h.state(), |x| {
+            x.contains("^[[<0;5;5M")
+        });
+        assert!(
+            !h.state().text().matches("^[[<0;").skip(2).any(|_| true),
+            "only the click in the text was reported: {}",
+            h.state().text()
+        );
+    }
+
+    #[test]
+    fn shift_keeps_the_selection_in_the_window() {
+        let s = Server::new("mouse-shift");
+        s.session("one", "hello-from-one");
+        let mut h = mouse_window(&s);
+        let from = cell_center(&h, 1, 1);
+        let to = cell_center(&h, 6, 1);
+        let shift = Modifiers::SHIFT;
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: shift,
+        };
+        h.event(Event::PointerMoved(from));
+        h.step();
+        h.event(button(from, true));
+        h.step();
+        for col in [3, 5, 6] {
+            h.event(Event::PointerMoved(cell_center(&h, col, 1)));
+            h.step();
+        }
+        h.event(button(to, false));
+        h.step();
+        assert!(
+            h.state().selection_text().is_some(),
+            "Shift selects in the window"
+        );
+        assert!(
+            !h.state().text().contains("^[[<0;1;1M"),
+            "and nothing is sent"
+        );
     }
 
     #[test]

@@ -20,7 +20,8 @@ if [ -n "$(find "$REPO/ui/src" -newer "$bin" -print -quit)" ]; then
   echo "Note: ui/src is newer than the built window; run make ui to see the latest." >&2
 fi
 w=$(mktemp -d)
-trap 'TMUX_TMPDIR=$w tmux kill-server 2>/dev/null; rm -rf "$w"' EXIT
+# -S: only this script's own server, whatever $TMUX says.
+trap 'tmux -S "$w/tmux-$(id -u)/default" kill-server 2>/dev/null; rm -rf "$w"' EXIT
 export TMUX_TMPDIR=$w
 unset TMUX TMUX_PANE
 # The window opens on its list (not on the setup assistant) when ~/.tmux.conf is the project's, and in Portuguese.
@@ -36,6 +37,9 @@ session b-quiet "sleep 10; echo 'build finished'; PS1='\$ ' exec sh"
 session c-asking "sleep 10; printf 'Install 3 packages? [Y/n] '; read answer; echo \"ok: \$answer\"; PS1='\$ ' exec sh"
 session d-bell "sleep 12; printf '\\a'; echo 'come here'; PS1='\$ ' exec sh"
 session e-finished "echo 'long job'; sleep 14; echo 'job done'; PS1='\$ ' exec sh"
+
+# As in the project's tmux.conf (the window scrolls either way, but this is the usual case).
+tmux set -g mouse on
 
 if [ -n "${BRASA_TRY_NO_WINDOW:-}" ]; then
   sleep 30

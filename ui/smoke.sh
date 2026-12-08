@@ -12,7 +12,8 @@ bin=${1:-$REPO/ui/target/release/brasa}
 work=$(mktemp -d)
 export HOME=$work/home TMUX_TMPDIR=$work XDG_CONFIG_HOME=$work/home/.config XDG_DATA_HOME=$work/home/.local/share
 unset TMUX TMUX_PANE
-trap 'tmux kill-server 2>/dev/null; rm -rf "$work"' EXIT
+# -S: only this script's own server, whatever $TMUX says.
+trap 'tmux -S "$work/tmux-$(id -u)/default" kill-server 2>/dev/null; rm -rf "$work"' EXIT
 mkdir -p "$HOME"
 
 # Single quotes on purpose: the session's shell computes 40+2, not this script.
