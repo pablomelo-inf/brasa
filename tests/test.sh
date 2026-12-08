@@ -12,7 +12,8 @@ WORK=$(mktemp -d /tmp/tmguiaXXXXXX)
 export HOME="$WORK/home" TMUX_TMPDIR="$WORK/tmux" XDG_DATA_HOME="$WORK/home/.local/share" XDG_CONFIG_HOME="$WORK/home/.config"
 mkdir -p "$HOME" "$TMUX_TMPDIR" "$WORK/bin"
 # Nothing from the real terminal may leak in: tm open would pick it and open real windows.
-unset TMUX TMUX_PANE TM_TERMINAL KITTY_WINDOW_ID KITTY_LISTEN_ON WEZTERM_PANE KONSOLE_VERSION GNOME_TERMINAL_SCREEN
+# TMUX_PLUGIN_MANAGER_PATH too: run inside a real tmux, it points TPM at the real ~/.tmux/plugins.
+unset TMUX TMUX_PANE TMUX_PLUGIN_MANAGER_PATH TM_TERMINAL KITTY_WINDOW_ID KITTY_LISTEN_ON WEZTERM_PANE KONSOLE_VERSION GNOME_TERMINAL_SCREEN
 trap 'tmux kill-server 2>/dev/null; rm -rf "$WORK"' EXIT
 
 fails=0
@@ -542,9 +543,11 @@ cfg_rc=$?
 tmux -L cfgcheck kill-server 2>/dev/null
 # The per-machine file is loaded.
 echo "set -g @tm-local-test yes" > "$HOME/.tmux.local.conf"
-tmux -L cfgcheck -f "$REPO/tmux.conf" new-session -d
-[ "$(tmux -L cfgcheck show -gv @tm-local-test 2>/dev/null)" = yes ] && ok "tmux.conf loads ~/.tmux.local.conf" || fail "\$HOME/.tmux.local.conf not loaded"
-tmux -L cfgcheck kill-server 2>/dev/null
+# Its own socket: a server killed on the line above may still be shutting down, and starting a new one on the
+# same socket right away failed now and then ("server exited unexpectedly", about 1 run in 300).
+tmux -L cfglocal -f "$REPO/tmux.conf" new-session -d
+[ "$(tmux -L cfglocal show -gv @tm-local-test 2>/dev/null)" = yes ] && ok "tmux.conf loads ~/.tmux.local.conf" || fail "\$HOME/.tmux.local.conf not loaded"
+tmux -L cfglocal kill-server 2>/dev/null
 rm "$HOME/.tmux.local.conf"
 
 # --- network: plugins, pinned commits, save and restore ---------------------
@@ -566,10 +569,9 @@ if [ "${RUN_NETWORK:-0}" = 1 ]; then
   unit_cmd() { tm _unit | sed -n "s/^$1=//p" | sed "s|%h|$HOME|g; s/\$\$/\$/g"; }
   nolocale() { env -u LANG -u LC_ALL -u LC_CTYPE PATH="$WORK/fakebin:$PATH" "$@"; }
   saved() { grep -qP "^pane\twork\t" "$XDG_DATA_HOME/tmux/resurrect/last" 2>/dev/null; }
-  # resurrect names a save by the second. A second save in the same second gets the same name, is
-  # compared with itself, found "unchanged" and removed, leaving "last" pointing to nothing. A loaded
-  # runner made that happen between the steps below, so each save here starts on a new second.
-  stop_save() { sleep 1; nolocale sh -c "$(unit_cmd ExecStop)"; }
+  # No pause before it: saves in the same second are handled by "tm save", which the service stops through (a
+  # loaded runner used to delete "last" between the steps below; the test after the first one is on purpose).
+  stop_save() { nolocale sh -c "$(unit_cmd ExecStop)"; }
   # continuum skips the restore when any other tmux process is around (it counts them),
   # so a server that is still exiting would make a restore test flaky: wait for it to be gone.
   no_tmux() { tmux kill-server 2>/dev/null; wait_for "! pgrep -u $(id -u) '^tmux' >/dev/null"; }
@@ -579,6 +581,16 @@ if [ "${RUN_NETWORK:-0}" = 1 ]; then
   wait_for "grep -qx 'args:' '$WORK/claude.log' 2>/dev/null" || fail "fake claude did not start"
   stop_save
   saved && ok "boot service save (ExecStop) works without a locale" || fail "ExecStop wrote an empty save"
+  # Saves in the same second, as when one by hand comes right before the boot service stops: resurrect names a
+  # save by the second, compares the second one with itself, finds it "unchanged" and removes it, so "last"
+  # pointed to nothing and the next boot restored nothing. Back to back, as fast as they go: "last" must hold.
+  burst=ok
+  for _ in 1 2 3 4; do
+    tm save >/dev/null 2>&1
+    nolocale sh -c "$(unit_cmd ExecStop)" >/dev/null 2>&1
+    [ -s "$XDG_DATA_HOME/tmux/resurrect/last" ] || burst="last gone: $(readlink "$XDG_DATA_HOME/tmux/resurrect/last")"
+  done
+  [ "$burst" = ok ] && saved && ok "saves in the same second keep 'last' on a real save" || fail "same-second saves: $burst"
   tmux kill-server 2>/dev/null
   # The boot service start: a bare server, continuum restores the save into it.
   nolocale sh -c "$(unit_cmd ExecStart)"
