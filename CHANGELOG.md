@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The terminal in the brasa window shows a scroll bar on its right edge when the session has history above the screen: the thumb is as long as the screen is of the whole text, sits at the bottom on the live screen and moves up as the wheel scrolls tmux's history. It asks tmux where the screen is (twice a second, and soon after the wheel), so it follows copy mode and the search too.
+
 - Two saves in the same second no longer leave `last` pointing to nothing. resurrect names a save by the second, compares a second save in that second with itself, finds it "unchanged" and deletes it, so the next boot restored nothing (and the window said "no save yet"). `tm save` now waits out the second of the previous save, and the boot service stops through `tm save` instead of calling resurrect directly (the unit changes: `tm update`, or `tm boot`, installs it). Covered by a test that saves back to back.
 - Tests no longer see the real `~/.tmux/plugins` when run inside a tmux (`TMUX_PLUGIN_MANAGER_PATH` leaked in), and the `~/.tmux.local.conf` test, which failed about 1 run in 300, has its own tmux socket.
 

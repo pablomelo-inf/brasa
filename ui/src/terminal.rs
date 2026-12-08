@@ -19,6 +19,7 @@ use std::io;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// A search in the session's history, done by tmux itself (copy mode): it finds, marks and scrolls.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +42,9 @@ pub struct Terminal {
     size: (u16, u16),
     /// A cell's size where it was last drawn (for the mouse).
     cell: egui::Vec2,
+    /// Where the screen is in tmux's history (the scroll bar), and when tmux was last asked.
+    history: Option<History>,
+    history_at: Instant,
 }
 
 /// What the PTY's thread tells the window.
@@ -87,6 +91,11 @@ const SCREEN: Color32 = Color32::from_rgb(0x12, 0x13, 0x17);
 const TEXT: Color32 = Color32::from_rgb(0xd6, 0xd7, 0xdc);
 const CURSOR: Color32 = Color32::from_rgb(0xfa, 0xb0, 0x05);
 const SELECTION: Color32 = Color32::from_rgb(0x8a, 0x3c, 0x0c);
+/// How often the scroll bar asks tmux where the screen is in the history, and how soon after the wheel.
+const HISTORY_EVERY: Duration = Duration::from_millis(500);
+const HISTORY_AFTER_WHEEL: Duration = Duration::from_millis(120);
+/// The shortest the bar's thumb gets, as a fraction of the track, so it can always be seen and hit.
+pub const MIN_THUMB: f32 = 0.06;
 
 /// Cells next to each other on a line with the same colors, drawn together.
 #[derive(Default)]
@@ -201,6 +210,8 @@ impl Terminal {
             pid,
             size,
             cell: egui::vec2(8.0, 16.0),
+            history: None,
+            history_at: Instant::now() - HISTORY_EVERY,
         })
     }
 
@@ -235,7 +246,16 @@ impl Terminal {
         let target = format!("={session}");
         self.tmux(&["switch-client", "-c", &tty, "-t", &target])?;
         self.session = session.to_string();
+        self.history_at = Instant::now() - HISTORY_EVERY;
         Ok(())
+    }
+
+    /// How long the session's history is and where the screen is in it, as tmux says.
+    pub fn history(&self) -> Option<History> {
+        let target = format!("={}:", self.session);
+        let format = "#{history_size},#{scroll_position},#{pane_in_mode}";
+        let out = self.tmux(&["display", "-p", "-t", &target, format]).ok()?;
+        parse_history(&out)
     }
 
     /// Searches the session's history with tmux's copy mode (the screen shows the match).
@@ -333,10 +353,18 @@ impl Terminal {
             ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, all));
             self.keyboard(ui);
         }
-        if resp.hovered() {
-            self.wheel(ui, rect, cell);
+        let scrolled = resp.hovered() && self.wheel(ui, rect, cell);
+        if scrolled {
+            // Soon, not at once: tmux has to scroll first.
+            self.history_at = Instant::now() - HISTORY_EVERY + HISTORY_AFTER_WHEEL;
         }
+        if self.history_at.elapsed() >= HISTORY_EVERY {
+            self.history = self.history();
+            self.history_at = Instant::now();
+        }
+        ui.ctx().request_repaint_after(HISTORY_EVERY);
         self.paint(ui, rect, cell, &font, focused);
+        self.scrollbar(ui, rect);
         resp
     }
 
@@ -395,7 +423,7 @@ impl Terminal {
     }
 
     /// The wheel scrolls tmux's history (its mouse mode: brasa's tmux.conf turns it on).
-    fn wheel(&self, ui: &egui::Ui, rect: egui::Rect, cell: egui::Vec2) {
+    fn wheel(&self, ui: &egui::Ui, rect: egui::Rect, cell: egui::Vec2) -> bool {
         let rows = self.size.1 as f32;
         let (dy, pos) = ui.input(|i| {
             let lines = i.events.iter().map(|e| match e {
@@ -413,7 +441,7 @@ impl Terminal {
             || !mode.intersects(TermMode::MOUSE_MODE)
             || !mode.contains(TermMode::SGR_MOUSE)
         {
-            return;
+            return false;
         }
         let at = pos.unwrap_or(rect.min) - rect.min;
         let col = (at.x / cell.x) as u32 + 1;
@@ -422,6 +450,27 @@ impl Terminal {
         let lines = (dy.abs().round() as u32).clamp(1, 10);
         let event = format!("\x1b[<{button};{col};{row}M").repeat(lines as usize);
         self.send(event.into_bytes());
+        true
+    }
+
+    /// The thin bar on the right edge: where the screen is in tmux's history. Shown only when there is
+    /// a history to scroll.
+    fn scrollbar(&self, ui: &egui::Ui, rect: egui::Rect) {
+        let Some((top, len)) = self.history.and_then(|h| thumb(&h, self.size.1)) else {
+            return;
+        };
+        let track = egui::Rect::from_min_max(
+            egui::pos2(rect.right() - 7.0, rect.top() + 2.0),
+            egui::pos2(rect.right() - 2.0, rect.bottom() - 2.0),
+        );
+        let p = ui.painter_at(rect);
+        p.rect_filled(track, 3.0, Color32::from_white_alpha(10));
+        let h = track.height();
+        let thumb = egui::Rect::from_min_max(
+            egui::pos2(track.left(), track.top() + top * h),
+            egui::pos2(track.right(), track.top() + (top + len) * h),
+        );
+        p.rect_filled(thumb, 3.0, Color32::from_white_alpha(90));
     }
 
     /// Runs of cells with the same colors are drawn as one text, each placed at its own column.
@@ -738,6 +787,36 @@ pub fn fit(size: egui::Vec2, cell: egui::Vec2) -> (u16, u16) {
     (count(size.x, cell.x, 2), count(size.y, cell.y, 1))
 }
 
+/// How long tmux's history of a pane is, and how many lines up from the live screen the view is.
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub struct History {
+    pub size: u32,
+    pub position: u32,
+}
+
+/// Reads "history_size,scroll_position,pane_in_mode" as tmux prints it (the position is empty outside
+/// copy mode: the live screen, 0).
+pub fn parse_history(out: &str) -> Option<History> {
+    let mut fields = out.trim().split(',');
+    let size = fields.next()?.parse().ok()?;
+    let position = match fields.next()? {
+        "" => 0,
+        n => n.parse().ok()?,
+    };
+    Some(History { size, position })
+}
+
+/// The bar's thumb as fractions of the track, (top, length): as long as the screen is of the whole text,
+/// at the bottom on the live screen and at the top at the oldest line. None with no history.
+pub fn thumb(h: &History, rows: u16) -> Option<(f32, f32)> {
+    if h.size == 0 {
+        return None;
+    }
+    let len = (rows as f32 / (h.size as f32 + rows as f32)).max(MIN_THUMB);
+    let up = h.position.min(h.size) as f32 / h.size as f32;
+    Some(((1.0 - len) * (1.0 - up), len))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -922,6 +1001,71 @@ mod tests {
         assert!(state().starts_with("0 "), "{}", state());
         // Stopping with no search going on is not an error.
         t.search(&Search::Stop).unwrap();
+    }
+
+    #[test]
+    fn reads_the_history_position_tmux_prints() {
+        // history_size, scroll_position (empty outside copy mode), pane_in_mode
+        assert_eq!(
+            parse_history("120,,0\n"),
+            Some(History {
+                size: 120,
+                position: 0
+            })
+        );
+        assert_eq!(
+            parse_history("120,30,1"),
+            Some(History {
+                size: 120,
+                position: 30
+            })
+        );
+        assert_eq!(parse_history(""), None);
+        assert_eq!(parse_history("no,thing"), None);
+    }
+
+    #[test]
+    fn the_thumb_is_where_the_screen_is_in_the_history() {
+        let at = |size, position, rows| thumb(&History { size, position }, rows);
+        // Nothing to scroll: no bar.
+        assert_eq!(at(0, 0, 24), None);
+        // At the bottom (the live screen): the thumb touches the bottom, 24 of 124 lines tall.
+        let (top, len) = at(100, 0, 24).unwrap();
+        assert!((len - 24.0 / 124.0).abs() < 1e-6);
+        assert!((top + len - 1.0).abs() < 1e-6);
+        // At the very top of the history: the thumb touches the top.
+        let (top, _) = at(100, 100, 24).unwrap();
+        assert!(top.abs() < 1e-6);
+        // In between it moves up as the position grows.
+        let (a, _) = at(100, 20, 24).unwrap();
+        let (b, _) = at(100, 60, 24).unwrap();
+        assert!(b < a);
+        // A position past the history (tmux counts differently at times) stays on the track.
+        let (top, len) = at(100, 500, 24).unwrap();
+        assert!(top >= 0.0 && top + len <= 1.0 + 1e-6);
+        // Huge history: the thumb stays big enough to see and to hit.
+        let (_, len) = at(1_000_000, 0, 24).unwrap();
+        assert!(len >= MIN_THUMB);
+    }
+
+    #[test]
+    fn the_history_comes_from_tmux() {
+        let s = Server::new("history");
+        s.session("one", "hello-from-one");
+        let t = Terminal::attach("one", &s.env, (80, 24), None).unwrap();
+        until("the session's screen", &t, |x| x.contains("hello-from-one"));
+        // A short screen has nothing above it.
+        assert_eq!(t.history().unwrap().size, 0);
+        t.send(b"seq 1 200\r".to_vec());
+        until("the output", &t, |x| x.contains("200"));
+        let h = t.history().unwrap();
+        assert!(h.size > 100, "history of {} lines", h.size);
+        assert_eq!(h.position, 0, "on the live screen");
+        // The top of the history, in copy mode: the position is all of it.
+        s.tmux(&["copy-mode", "-t", "=one:"]);
+        s.tmux(&["send-keys", "-t", "=one:", "-X", "history-top"]);
+        let h = t.history().unwrap();
+        assert_eq!(h.position, h.size);
     }
 
     #[test]
