@@ -57,6 +57,8 @@ pub struct Terminal {
     history_at: Instant,
     /// Where in the thumb it was grabbed, as a fraction of the track: it stays under the pointer.
     grab: f32,
+    /// Whether the program was last told the window has focus (for its focus reports).
+    told_focus: Option<bool>,
 }
 
 /// What the PTY's thread tells the window.
@@ -485,6 +487,7 @@ impl Terminal {
             history: None,
             history_at: Instant::now() - HISTORY_EVERY,
             grab: 0.0,
+            told_focus: None,
         })
     }
 
@@ -687,9 +690,22 @@ impl Terminal {
             self.history_at = Instant::now();
         }
         ui.ctx().request_repaint_after(HISTORY_EVERY);
+        // The window counts as focused only while the system has it too (a click elsewhere on the desktop).
+        let focused = focused && ui.input(|i| i.focused);
+        self.report_focus(focused);
         self.paint(ui, rect, cell, &font, focused);
         self.scrollbar(ui, rect, resp.id);
         resp
+    }
+
+    /// Tells the program the window gained or lost focus (CSI I / CSI O) when it asked for it (vim, tmux
+    /// with focus-events): once at each change, and the first time only if focus is already there.
+    fn report_focus(&mut self, focused: bool) {
+        let on = self.term.lock().mode().contains(TermMode::FOCUS_IN_OUT);
+        if let Some(bytes) = focus_report(self.told_focus, focused, on) {
+            self.send(bytes.to_vec());
+        }
+        self.told_focus = Some(focused);
     }
 
     fn keyboard(&mut self, ui: &egui::Ui) {
@@ -1056,7 +1072,8 @@ impl Terminal {
         let cursor = content.cursor;
         if cursor.shape != CursorShape::Hidden {
             let r = egui::Rect::from_min_size(at(cursor.point.line.0, cursor.point.column.0), cell);
-            if focused {
+            let (r, filled) = cursor_look(cursor.shape, r, focused);
+            if filled {
                 p.rect_filled(r, 0.0, CURSOR.gamma_multiply(0.7));
             } else {
                 p.rect_stroke(
@@ -1507,6 +1524,27 @@ fn zoom_size(ui: &egui::Ui, focused: bool, over: bool) -> f32 {
     }
     ui.ctx().data_mut(|d| d.insert_temp(id, size));
     size
+}
+
+/// What to tell the program when focus is NOW and it was WAS before (none: never told): CSI I when it
+/// is gained, CSI O when lost; nothing when the program did not ask (ON), when nothing changed, or at the
+/// start while the window is not focused (the program assumes it is not).
+fn focus_report(was: Option<bool>, now: bool, on: bool) -> Option<&'static [u8]> {
+    if !on || was.unwrap_or(false) == now {
+        return None;
+    }
+    Some(if now { b"\x1b[I" } else { b"\x1b[O" })
+}
+
+/// The cursor's rectangle in the cell R and whether it is filled: a block (solid while focused, an outline
+/// otherwise), a bar at the left or a line at the bottom (both solid), or the outline a program asks for.
+fn cursor_look(shape: CursorShape, r: egui::Rect, focused: bool) -> (egui::Rect, bool) {
+    match shape {
+        CursorShape::Beam => (r.with_max_x(r.min.x + 2.0_f32.min(r.width())), true),
+        CursorShape::Underline => (r.with_min_y(r.max.y - 2.0_f32.min(r.height())), true),
+        CursorShape::HollowBlock => (r, false),
+        _ => (r, focused),
+    }
 }
 
 #[cfg(test)]
@@ -2579,6 +2617,65 @@ mod tests {
             Some("bcd\nhij"),
             "columns 2 to 4 of both lines, not the lines in between"
         );
+    }
+
+    #[test]
+    fn focus_is_reported_only_when_asked_and_when_it_changes() {
+        assert_eq!(focus_report(None, true, true), Some(&b"\x1b[I"[..]));
+        assert_eq!(focus_report(Some(false), true, true), Some(&b"\x1b[I"[..]));
+        assert_eq!(focus_report(Some(true), false, true), Some(&b"\x1b[O"[..]));
+        assert_eq!(focus_report(Some(true), true, true), None, "no change");
+        assert_eq!(
+            focus_report(None, false, true),
+            None,
+            "starts unfocused: nothing to say"
+        );
+        assert_eq!(
+            focus_report(Some(false), true, false),
+            None,
+            "the program did not ask"
+        );
+    }
+
+    #[test]
+    fn the_cursor_shape_decides_its_look() {
+        let r = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(8.0, 16.0));
+        assert_eq!(cursor_look(CursorShape::Block, r, true), (r, true));
+        assert_eq!(cursor_look(CursorShape::Block, r, false), (r, false));
+        assert_eq!(cursor_look(CursorShape::HollowBlock, r, true), (r, false));
+        let (bar, filled) = cursor_look(CursorShape::Beam, r, false);
+        assert!(filled && bar.width() == 2.0 && bar.height() == 16.0 && bar.min == r.min);
+        let (line, filled) = cursor_look(CursorShape::Underline, r, false);
+        assert!(filled && line.height() == 2.0 && line.width() == 8.0 && line.max == r.max);
+    }
+
+    #[test]
+    fn a_program_that_asked_hears_the_window_gain_and_lose_focus() {
+        let s = Server::new("focus");
+        s.session("one", "hello-from-one");
+        s.tmux(&["set", "-g", "focus-events", "on"]);
+        let t = Terminal::attach("one", &s.env, (80, 24), None).unwrap();
+        until("the session's screen", &t, |x| x.contains("hello-from-one"));
+        t.send(b"printf '\\033[?1004h'; cat -v\r".to_vec());
+        let start = Instant::now();
+        while !t.term.lock().mode().contains(TermMode::FOCUS_IN_OUT) {
+            assert!(start.elapsed() < Duration::from_secs(10), "no focus mode");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(640.0, 400.0))
+            .build_ui_state(|ui, t: &mut Terminal| _ = t.show(ui, "Terminal"), t);
+        h.step();
+        let at = cell_center(&h, 5, 5);
+        h.hover_at(at);
+        h.step();
+        h.drag_at(at);
+        h.drop_at(at);
+        h.step();
+        until("focus gained", h.state(), |x| x.contains("^[[I"));
+        h.input_mut().focused = false;
+        h.step();
+        until("focus lost", h.state(), |x| x.contains("^[[O"));
     }
 
     #[test]

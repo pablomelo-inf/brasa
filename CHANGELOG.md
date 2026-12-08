@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- brasa: the terminal tells the program when the window gains or loses focus (`CSI I` / `CSI O`) if it asked for it (vim, tmux with `focus-events on`), and the window counts as unfocused while the desktop's focus is elsewhere; the cursor draws the shape the program asks for (block, bar, underline, outline).
 - brasa: Alt+drag in the terminal selects a block of columns (a rectangle) instead of whole lines.
 - brasa: three clicks in the terminal select the whole line (two still pick a word), and the middle button pastes the clipboard (the window has the clipboard, not X's primary selection).
 - Landing page (`site/`): three static pages, Portuguese at the root, English in `en/` and Spanish in `es/`, built by `make site` from one template and `site/texts.json`, with the SEO a search engine reads (title, description, canonical, hreflang, Open Graph, `sitemap.xml`, `robots.txt`), structured data (`SoftwareApplication` and `FAQPage`) and an `llms.txt`. No scripts, no external fonts or images. `make site-test` (also in CI) checks all of it and that nothing personal ends up in the site. The `Site` workflow publishes it to GitHub Pages, only when the repository's owner runs it or merges a change to `site/`, and only what the build writes.
