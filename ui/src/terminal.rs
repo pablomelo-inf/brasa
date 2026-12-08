@@ -111,6 +111,17 @@ const BAR: f32 = 12.0;
 /// The shortest the bar's thumb gets, as a fraction of the track, so it can always be seen and hit.
 pub const MIN_THUMB: f32 = 0.06;
 
+/// What a cell shows: its character followed by the zero-width ones stored with it (combining marks, the
+/// joiner of emoji sequences, variation selectors), so "é" written as e + accent, a family or a flag keep
+/// together. An empty cell is a space.
+fn cell_text(cell: &alacritty_terminal::term::cell::Cell) -> String {
+    let mut text = String::from(cell.c);
+    if let Some(extra) = cell.zerowidth() {
+        text.extend(extra);
+    }
+    text
+}
+
 /// Whether URL may be handed to the browser: a web address and nothing else (the text comes from the
 /// terminal, so it is not trusted: no other scheme, no spaces or control characters, nothing that
 /// could pass as an option).
@@ -242,6 +253,15 @@ fn open_in_browser(url: &str) {
     }
 }
 
+/// TEXT as it is drawn: without the characters that only glue others (the zero-width joiner of emoji
+/// sequences, the variation selectors). The font has no glyph for them, or draws one of its own; they
+/// stay in `cell_text`, so a copy keeps the sequence whole.
+fn shown(text: &str) -> String {
+    text.chars()
+        .filter(|c| !matches!(c, '\u{200D}' | '\u{FE0E}' | '\u{FE0F}'))
+        .collect()
+}
+
 /// How a cell's underline is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Underline {
@@ -346,11 +366,25 @@ struct Run {
     style: Style,
     text: String,
     cells: usize,
+    /// A wide cell or one with combining marks: drawn alone.
+    solo: bool,
 }
 
 impl Run {
-    fn joins(&self, line: i32, col: usize, fg: Color32, bg: Option<Color32>, style: Style) -> bool {
-        self.line == line
+    /// Whether the next cell, at LINE and COL, continues this run. SOLO says it is a wide cell or has
+    /// combining marks: those stand alone (before and after), each at its own column.
+    fn joins(
+        &self,
+        line: i32,
+        col: usize,
+        fg: Color32,
+        bg: Option<Color32>,
+        style: Style,
+        solo: bool,
+    ) -> bool {
+        !self.solo
+            && !solo
+            && self.line == line
             && self.col + self.cells == col
             && self.fg == fg
             && self.bg == bg
@@ -504,7 +538,7 @@ impl Terminal {
         for cell in content.display_iter {
             let row = cell.point.line.0 + content.display_offset as i32;
             if let Some(line) = usize::try_from(row).ok().and_then(|r| rows.get_mut(r)) {
-                line.push(cell.c);
+                line.push_str(&cell_text(cell.cell));
             }
         }
         let rows: Vec<&str> = rows.iter().map(|r| r.trim_end()).collect();
@@ -1018,15 +1052,16 @@ impl Terminal {
             if content.selection.is_some_and(|s| s.contains(c.point)) {
                 (fg, bg) = (Color32::WHITE, Some(SELECTION));
             }
-            let ch = if c.flags.contains(Flags::HIDDEN) {
-                ' '
+            let text = if c.flags.contains(Flags::HIDDEN) {
+                " ".to_string()
             } else {
-                c.c
+                cell_text(c.cell)
             };
             let line = c.point.line.0;
             let col = c.point.column.0;
             let style = Style::of(c.flags);
-            if !run.joins(line, col, fg, bg, style) {
+            let solo = c.flags.contains(Flags::WIDE_CHAR) || c.cell.zerowidth().is_some();
+            if !run.joins(line, col, fg, bg, style, solo) {
                 run.draw(&p, at(run.line, run.col), cell, font);
                 run = Run {
                     line,
@@ -1036,9 +1071,10 @@ impl Terminal {
                     style,
                     text: String::new(),
                     cells: 0,
+                    solo,
                 };
             }
-            run.text.push(ch);
+            run.text.push_str(&shown(&text));
             run.cells += if c.flags.contains(Flags::WIDE_CHAR) {
                 2
             } else {
@@ -2679,6 +2715,25 @@ mod tests {
     }
 
     #[test]
+    fn wide_and_combined_cells_are_drawn_alone_at_their_column() {
+        let red = Color32::RED;
+        let run = Run {
+            fg: red,
+            cells: 2,
+            ..Run::default()
+        };
+        // A plain cell joins the run; one that is wide or carries combining marks never does, so a glyph
+        // whose width is not exactly its cells cannot push the rest of the line.
+        assert!(run.joins(0, 2, red, None, Style::default(), false));
+        assert!(!run.joins(0, 2, red, None, Style::default(), true));
+        let solo = Run { solo: true, ..run };
+        assert!(
+            !solo.joins(0, 2, red, None, Style::default(), false),
+            "nothing joins after it either"
+        );
+    }
+
+    #[test]
     fn runs_join_only_with_the_same_style() {
         let red = Color32::RED;
         let mut run = Run {
@@ -2686,14 +2741,14 @@ mod tests {
             cells: 2,
             ..Run::default()
         };
-        assert!(run.joins(0, 2, red, None, Style::default()));
+        assert!(run.joins(0, 2, red, None, Style::default(), false));
         let bold = Style {
             bold: true,
             ..Style::default()
         };
-        assert!(!run.joins(0, 2, red, None, bold));
+        assert!(!run.joins(0, 2, red, None, bold, false));
         run.style = bold;
-        assert!(run.joins(0, 2, red, None, bold));
+        assert!(run.joins(0, 2, red, None, bold, false));
     }
 
     #[test]
@@ -2901,6 +2956,148 @@ mod tests {
         // The program saw no click: only its own echo of what was typed is on the screen.
         let screen = h.state().text();
         assert!(!screen.contains("^[[<"), "{screen}");
+    }
+
+    /// A terminal of 40x5 that was fed BYTES, with no tmux in between.
+    fn fed(bytes: &[u8]) -> Term<Listener> {
+        use alacritty_terminal::vte::ansi::Processor;
+        let mut term = Term::new(
+            Config::default(),
+            &Size(40, 5),
+            Listener(Arc::new(Shared::default())),
+        );
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut term, bytes);
+        term
+    }
+
+    #[test]
+    fn the_terminal_font_has_the_emoji_programs_print() {
+        // The built-in fonts of egui cover them only with its monochrome emoji feature; without it
+        // these are empty boxes on the screen.
+        let missing = std::cell::RefCell::new(Vec::new());
+        let mut h = egui_kittest::Harness::new_ui(|ui| {
+            let font = egui::FontId::monospace(13.0);
+            for c in [
+                '\u{2764}',
+                '\u{1F468}',
+                '\u{1F469}',
+                '\u{1F467}',
+                '\u{1F600}',
+                '\u{2705}',
+                '\u{1F680}',
+                '\u{26A0}',
+                'a',
+                'é',
+                'ñ',
+                '─',
+                '█',
+            ] {
+                if !ui.ctx().fonts_mut(|f| f.has_glyph(&font, c)) {
+                    missing.borrow_mut().push(format!("U+{:04X}", c as u32));
+                }
+            }
+        });
+        h.step();
+        assert!(
+            missing.borrow().is_empty(),
+            "no glyph for {:?}",
+            missing.borrow()
+        );
+    }
+
+    #[test]
+    fn invisible_joiners_are_not_drawn_but_are_still_copied() {
+        // The family: three people glued by joiners. Drawn as the people only; the font has no glyph for
+        // the joiner, or draws it as a figure of its own.
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        assert_eq!(shown(family), "\u{1F468}\u{1F469}\u{1F467}");
+        // The heart keeps its glyph; its variation selector is not a thing to draw.
+        assert_eq!(shown("\u{2764}\u{FE0F}"), "\u{2764}");
+        assert_eq!(shown("\u{2764}\u{FE0E}"), "\u{2764}");
+        // Combining accents are drawn (the font puts them over the letter).
+        assert_eq!(shown("e\u{301}"), "e\u{301}");
+        assert_eq!(shown("abc"), "abc");
+        // What is copied keeps everything: cell_text is the source, shown only the drawing.
+        let term = fed(family.as_bytes());
+        let first = &term.grid()[Point::new(Line(0), Column(0))];
+        assert!(cell_text(first).contains('\u{200D}'));
+    }
+
+    #[test]
+    fn a_cell_keeps_its_combining_marks_and_joiners() {
+        // "é" as e + combining acute; a flag (two regional indicators); a family (ZWJ sequence);
+        // a heart with the emoji variation selector.
+        let term = fed("e\u{301} \u{1F1E7}\u{1F1F7} \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} \u{2764}\u{FE0F}".as_bytes());
+        let row: String = (0..term.columns())
+            .map(|c| &term.grid()[Point::new(Line(0), Column(c))])
+            .filter(|c| {
+                !c.flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            })
+            .map(cell_text)
+            .collect();
+        assert!(row.starts_with("e\u{301} "), "{row:?}");
+        assert!(
+            row.contains("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}"),
+            "the family stays one: {row:?}"
+        );
+        assert!(
+            row.contains("\u{2764}\u{FE0F}"),
+            "the heart keeps its selector: {row:?}"
+        );
+        // A plain cell is just its character; an empty one is a space.
+        let plain = &term.grid()[Point::new(Line(1), Column(0))];
+        assert_eq!(cell_text(plain), " ");
+    }
+
+    #[test]
+    fn the_up_arrow_recalls_the_history_of_a_shell_with_one() {
+        use egui_kittest::Harness;
+        let s = Server::new("up-arrow");
+        // A bash with line editing and history (the plain sh of the other tests has neither).
+        s.tmux(&[
+            "-f",
+            "/dev/null",
+            "new-session",
+            "-d",
+            "-s",
+            "one",
+            "-x",
+            "80",
+            "-y",
+            "24",
+            "PS1='$ ' exec bash --norc --noprofile -i",
+        ]);
+        let t = Terminal::attach("one", &s.env, (80, 24), None).unwrap();
+        until("the prompt", &t, |x| x.contains("$"));
+        t.send(b"echo recalled-by-up\r".to_vec());
+        until("its output", &t, |x| {
+            x.lines().any(|l| l == "recalled-by-up")
+        });
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(640.0, 400.0))
+            .build_ui_state(|ui, t: &mut Terminal| _ = t.show(ui, "Terminal"), t);
+        h.step();
+        // Focus the terminal as a click does, then press Up.
+        let at = {
+            use egui_kittest::kittest::Queryable;
+            h.get_by_label("Terminal").rect().center()
+        };
+        h.hover_at(at);
+        h.step();
+        h.drag_at(at);
+        h.step();
+        h.drop_at(at);
+        h.step();
+        h.key_press(Key::ArrowUp);
+        h.step();
+        until("the command back at the prompt", h.state(), |x| {
+            // The last prompt line (the last row of the screen is tmux's own status bar).
+            x.lines()
+                .rfind(|l| l.starts_with("$ "))
+                .is_some_and(|l| l == "$ echo recalled-by-up")
+        });
     }
 
     #[test]

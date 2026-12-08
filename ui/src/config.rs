@@ -60,6 +60,27 @@ pub fn write_switch(path: &Path, on: bool) -> Result<(), String> {
     write_atomic(path, if on { "on\n" } else { "off\n" })
 }
 
+/// The name saved in PATH (a font family): one valid line; none when there is no file or it holds anything else.
+pub fn read_name(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let name = text.trim_end_matches('\n');
+    crate::fonts::valid_name(name).then(|| name.to_owned())
+}
+
+/// Saves NAME in PATH, or removes the file when there is none (back to the default).
+pub fn write_name(path: &Path, name: Option<&str>) -> Result<(), String> {
+    match name {
+        Some(n) if crate::fonts::valid_name(n) => write_atomic(path, &format!("{n}\n")),
+        Some(n) => Err(format!("not a font name: {n:?}")),
+        None => match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(format!("{}: {e}", path.display()))
+            }
+            _ => Ok(()),
+        },
+    }
+}
+
 /// A temporary file, then a rename: a file is never seen half written. Creates the folder.
 fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
     let dir = path.parent().ok_or("no folder for the file")?;
@@ -84,6 +105,28 @@ mod tests {
         for bad in ["", "yes", "1", "ON", "on off", "../"] {
             assert_eq!(parse_switch(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_name_is_kept_and_removed_with_its_file() {
+        let dir = std::env::temp_dir().join(format!("brasa-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("font");
+        assert_eq!(read_name(&file), None);
+        write_name(&file, Some("Ubuntu Mono")).unwrap();
+        assert_eq!(read_name(&file).as_deref(), Some("Ubuntu Mono"));
+        assert!(write_name(&file, Some("a\nb")).is_err(), "one line only");
+        assert_eq!(
+            read_name(&file).as_deref(),
+            Some("Ubuntu Mono"),
+            "untouched"
+        );
+        write_name(&file, None).unwrap();
+        assert_eq!(read_name(&file), None);
+        write_name(&file, None).unwrap();
+        std::fs::write(&file, "bad\x01name\n").unwrap();
+        assert_eq!(read_name(&file), None, "a control character is no name");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

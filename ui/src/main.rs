@@ -5,6 +5,7 @@ mod app;
 mod attention;
 mod config;
 mod engine;
+mod fonts;
 mod i18n;
 mod logic;
 mod terminal;
@@ -21,6 +22,17 @@ fn messages_locale(get: impl Fn(&str) -> Option<String>) -> String {
         .into_iter()
         .filter_map(|k| get(k).filter(|v| !v.is_empty()))
         .next()
+        .unwrap_or_default()
+}
+
+/// The monospace fonts the system lists (fontconfig); none when `fc-list` is not there.
+fn system_fonts() -> Vec<fonts::Font> {
+    std::process::Command::new("fc-list")
+        .args(fonts::LIST_ARGS)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| fonts::scan(&String::from_utf8_lossy(&o.stdout)))
         .unwrap_or_default()
 }
 
@@ -42,11 +54,19 @@ fn main() -> eframe::Result {
             var("HOME").as_deref(),
             "attention",
         ),
+        font_file: config::config_path(
+            var("XDG_CONFIG_HOME").as_deref(),
+            var("HOME").as_deref(),
+            "font",
+        ),
+        fonts: system_fonts(),
         locale: messages_locale(var),
         home: var("HOME").unwrap_or_default(),
         background: true,
         smoke_file: env::var_os("BRASA_SMOKE_FILE").map(Into::into),
     };
+    let opts_fonts = opts.fonts.clone();
+    let saved_font = opts.font_file.as_deref().and_then(config::read_name);
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("brasa")
         // Matches brasa.desktop (StartupWMClass), so the desktop shows the brasa icon for this window.
@@ -65,6 +85,7 @@ fn main() -> eframe::Result {
         "brasa",
         native,
         Box::new(|cc| {
+            fonts::install(&cc.egui_ctx, &opts_fonts, saved_font.as_deref());
             app::theme(&cc.egui_ctx);
             Ok(Box::new(app::BrasaApp::new(Arc::new(engine::Tm), opts)))
         }),

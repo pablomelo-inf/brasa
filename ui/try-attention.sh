@@ -32,7 +32,8 @@ echo pt > "$w/.config/brasa/language"
 session() { # session NAME SCRIPT
   tmux -f /dev/null new-session -d -s "$1" -x 110 -y 30 -c "$w" "$2"
 }
-session a-calm "PS1='\$ ' exec sh"
+# a-calm runs bash, with history and line editing (the others run plain sh): try the Up arrow here.
+session a-calm "PS1='\$ ' exec bash --norc --noprofile -i"
 session b-quiet "sleep 10; echo 'build finished'; PS1='\$ ' exec sh"
 session c-asking "sleep 10; printf 'Install 3 packages? [Y/n] '; read answer; echo \"ok: \$answer\"; PS1='\$ ' exec sh"
 session d-bell "sleep 12; printf '\\a'; echo 'come here'; PS1='\$ ' exec sh"
