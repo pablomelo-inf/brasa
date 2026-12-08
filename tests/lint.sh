@@ -8,13 +8,13 @@ SHELLCHECK=koalaman/shellcheck@sha256:bb596a0d169b85ddd81d8b6d3a2ff6d5baf5fca10b
 MARKDOWNLINT=davidanson/markdownlint-cli2@sha256:70ead7c0352d22d04bbe612cd96b54ec591538d8f4626cafe391bb2ecf3639ca
 
 echo "== shellcheck =="
-docker run --rm -v "$REPO:/repo:ro" -w /repo "$SHELLCHECK" bin/tm completions/tm.bash tests/*.sh ui/*.sh packaging/*.sh .githooks/pre-push
+docker run --rm -v "$REPO:/repo:ro" -w /repo "$SHELLCHECK" bin/tm completions/tm.bash tests/*.sh ui/*.sh packaging/*.sh site/*.sh .githooks/pre-push
 echo "No issues."
 
 # A throwaway tmux is only ever killed through its own socket (-S or -L): TMUX_TMPDIR alone is not enough,
 # an inherited $TMUX wins over it and a bare kill-server then ends the real server (and all its sessions).
 echo "== tmux kill-server =="
-bare=$(grep -nE 'kill-server' "$REPO"/tests/*.sh "$REPO"/ui/*.sh "$REPO"/packaging/*.sh \
+bare=$(grep -nE 'kill-server' "$REPO"/tests/*.sh "$REPO"/ui/*.sh "$REPO"/packaging/*.sh "$REPO"/site/*.sh \
   | grep -v '/tests/lint.sh:' | grep -vE '^[^:]*:[0-9]+:[[:space:]]*#' | grep -vE 'tmux[^|;&]* -[SL] ' || true)
 if [ -n "$bare" ]; then
   echo "kill-server without -S or -L (it could reach the real tmux server):" >&2

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Landing page: the window in the page is now a real picture of it, in each language (taken by `make site-shots` on a virtual display with made-up sessions), the pages carry a preview image (`og:image`, Twitter large card) and a `screenshot` in the structured data, and the text lists what 3.2.0 adds to the terminal. The test refuses any PNG with metadata chunks.
+
 ## 3.2.0
 
 - brasa: the bell of a program (`printf '\a'`, a finished build) flashes the terminal's screen briefly (no sound), and an input method (IBus, Fcitx: Chinese, Japanese, Korean, dead keys) works in the terminal: what it is composing is shown at the cursor, its candidate window opens there, and the committed text is typed.

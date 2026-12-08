@@ -102,6 +102,8 @@ class SiteTest(unittest.TestCase):
             sorted([
                 "index.html", "en/index.html", "es/index.html", "style.css", "favicon.svg",
                 "robots.txt", "sitemap.xml", "llms.txt",
+                *[f"brasa-window-{lang}.png" for lang in LANGS],
+                *[f"brasa-og-{lang}.png" for lang in LANGS],
             ]),
         )
 
@@ -147,7 +149,24 @@ class SiteTest(unittest.TestCase):
             self.assertEqual(p.meta["og:url"], self.url(lang))
             self.assertEqual(p.meta["og:type"], "website")
             self.assertEqual(p.meta["og:locale"][:2], lang)
-            self.assertIn("twitter:card", p.meta)
+            self.assertEqual(p.meta["twitter:card"], "summary_large_image")
+            # The preview picture is an absolute address, the language's own crop of the window.
+            image = f"{BASE}/brasa-og-{lang}.png"
+            self.assertEqual(p.meta["og:image"], image)
+            self.assertEqual(p.meta["twitter:image"], image)
+            self.assertTrue(p.meta["og:image:alt"])
+            self.assertEqual((p.meta["og:image:width"], p.meta["og:image:height"]), ("1100", "576"))
+
+    def test_the_page_shows_the_real_window_in_its_language(self):
+        for lang, p in self.pages.items():
+            shots = [i for i in p.images if "brasa-window-" in i.get("src", "")]
+            self.assertEqual(len(shots), 1, lang)
+            src = shots[0]["src"]
+            self.assertTrue(src.endswith(f"brasa-window-{lang}.png"), src)
+            self.assertEqual((shots[0]["width"], shots[0]["height"]), ("1100", "700"))
+            self.assertTrue(len(shots[0]["alt"]) > 20, "the alt text describes the picture")
+            self.assertTrue((self.out / LANGS[lang] / src).resolve().is_file())
+            self.assertIn(f"{BASE}/brasa-window-{lang}.png", json.dumps(p.json_ld, ensure_ascii=False))
 
     def test_structured_data_describes_the_software_and_the_questions(self):
         for lang, p in self.pages.items():
@@ -248,10 +267,26 @@ class SiteTest(unittest.TestCase):
         for lang in LANGS:
             self.assertIn(self.url(lang), text)
 
+    def test_the_pictures_carry_no_metadata(self):
+        # A PNG's text, EXIF and time chunks can hold a machine's name or a date: none is allowed.
+        import struct
+        forbidden = {b"tEXt", b"zTXt", b"iTXt", b"eXIf", b"tIME"}
+        pictures = sorted(self.out.glob("*.png"))
+        self.assertEqual(len(pictures), 6)
+        for path in pictures:
+            data = path.read_bytes()
+            self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n", path.name)
+            pos, kinds = 8, set()
+            while pos + 8 <= len(data):
+                size, kind = struct.unpack(">I4s", data[pos:pos + 8])
+                kinds.add(kind)
+                pos += 12 + size
+            self.assertFalse(kinds & forbidden, f"{path.name}: {kinds & forbidden}")
+
     def test_nothing_personal_ends_up_in_the_site(self):
         patterns = [r"/home/", r"@gmail\.", r"@hotmail\.", r"claude\.ai/", r"/tmp/claude", r"BEGIN [A-Z ]*PRIVATE KEY"]
         for path in self.out.rglob("*"):
-            if path.is_file():
+            if path.is_file() and path.suffix != ".png":
                 text = path.read_text()
                 for pat in patterns:
                     self.assertNotRegex(text, pat, f"{path.name}: {pat}")
