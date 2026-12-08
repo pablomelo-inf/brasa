@@ -3,6 +3,7 @@
 ## Unreleased
 
 - `packaging/apt.sh` builds the signed APT repository of the releases (`dists/stable` with `InRelease` and `Release.gpg`, a `pool` with the 3 newest versions per architecture, the public key) with `apt-ftparchive` and `gpg` only, and `make apt-test` checks it with a throwaway key: layout, signatures, and `apt update`, `install`, `upgrade` and `remove` in clean Ubuntu 22.04 and 24.04, plus the refusal of a tampered index and of a key that did not sign it. Nothing is published yet: the signing key and the release workflow come next.
+- brasa: the terminal answers the color questions of programs (OSC 4, 10, 11: vim, bat and others pick a light or dark theme from the background, and tmux asks for them) with the window's own colors, and honors a program that changes a color of the palette, the foreground or the background. The search in the window was already marked on screen by tmux; a test now keeps it that way.
 
 ## 3.2.0
 
