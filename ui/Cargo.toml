@@ -11,6 +11,12 @@ publish = false
 # X11/Wayland and OpenGL are loaded at run time from what every Linux desktop has.
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "wayland", "x11"] }
 alacritty_terminal = { version = "0.26", default-features = false }
+# The monochrome emoji fonts of egui (built in, a few hundred KB): programs print emoji, and without these
+# a heart or a family is an empty box. eframe has no switch for them, so egui is named here (same crate).
+egui = { version = "0.38", default-features = false, features = ["monochrome_emoji_fonts"] }
+# Color emoji: the system's font (Noto Color Emoji) is bitmaps in PNG, which epaint draws only with this.
+# It adds a small CPU rasterizer (vello_cpu) and a PNG decoder; epaint is the crate egui already uses.
+epaint = { version = "0.38", default-features = false, features = ["color_fonts"] }
 
 [dev-dependencies]
 # Drives the real interface in tests (clicks, keys, text) without a screen.
