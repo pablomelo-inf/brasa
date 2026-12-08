@@ -11,10 +11,12 @@ REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 WORK=$(mktemp -d /tmp/tmguiaXXXXXX)
 export HOME="$WORK/home" TMUX_TMPDIR="$WORK/tmux" XDG_DATA_HOME="$WORK/home/.local/share" XDG_CONFIG_HOME="$WORK/home/.config"
 mkdir -p "$HOME" "$TMUX_TMPDIR" "$WORK/bin"
+# Ends the test's own tmux server through its socket (-S wins over any inherited $TMUX: never the real one).
+kill_tmux() { tmux -S "${1:-$TMUX_TMPDIR}/tmux-$(id -u)/default" kill-server 2>/dev/null; }
 # Nothing from the real terminal may leak in: tm open would pick it and open real windows.
 # TMUX_PLUGIN_MANAGER_PATH too: run inside a real tmux, it points TPM at the real ~/.tmux/plugins.
 unset TMUX TMUX_PANE TMUX_PLUGIN_MANAGER_PATH TM_TERMINAL KITTY_WINDOW_ID KITTY_LISTEN_ON WEZTERM_PANE KONSOLE_VERSION GNOME_TERMINAL_SCREEN
-trap 'tmux kill-server 2>/dev/null; rm -rf "$WORK"' EXIT
+trap 'kill_tmux; rm -rf "$WORK"' EXIT
 
 fails=0
 ok()   { echo "ok   - $1"; }
@@ -84,7 +86,7 @@ q tm detach "x; touch $WORK/pwned3"
 [ ! -e "$WORK/pwned3" ] && ok "detach: ; in name is not executed" || fail "detach: ; in name was executed"
 q tm create -x
 tmux has-session -t =-x 2>/dev/null && ok "create: a name starting with - is a name, not an option" || fail "create: -x not created"
-tmux kill-server 2>/dev/null
+kill_tmux
 
 q tm create work
 q tm create work && fail "create: a second create should fail" || ok "create: refuses an existing name"
@@ -102,13 +104,13 @@ mkdir -p "$WORK/proj dir"
 q tm create proj "$WORK/proj dir"
 [ "$(tmux display -p -t =proj: '#{pane_current_path}')" = "$WORK/proj dir" ] && ok "create NAME DIR: starts in DIR" || fail "create NAME DIR: wrong folder"
 q tm create nodir "$WORK/missing" && fail "create with a missing DIR should fail" || ok "create: missing DIR fails"
-tmux kill-server 2>/dev/null
+kill_tmux
 
 # --- exact targets: "pro" must never pick "projeto" by prefix ---------------
 q tm create projeto
 q tm kill pro; q tm rename pro x; q tm detach pro
 tmux has-session -t =projeto 2>/dev/null && ok "kill/rename/detach: no prefix match" || fail "hit 'projeto' via prefix 'pro'"
-tmux kill-server 2>/dev/null
+kill_tmux
 
 # --- clean, attach inside tmux (needs a real client) ------------------------
 q tm create "a b"; q tm create busy
@@ -128,7 +130,7 @@ if wait_for "attached busy"; then
 else
   fail "could not attach a test client (is 'script' installed?)"
 fi
-tmux kill-server 2>/dev/null
+kill_tmux
 
 # --- open: terminals are stubbed and log their arguments --------------------
 stub gnome-terminal; stub xfce4-terminal; stub xterm
@@ -155,7 +157,7 @@ wait_for "[ -s '$WORK/xterm.log' ]"
 grep -qx -- '-e env -u TMUX -u TMUX_PANE tmux attach-session -t =oa' "$WORK/xterm.log" \
   && ok "open: any other terminal gets -e COMMAND" || fail "open: generic terminal wrong call"
 TM_TERMINAL=no-such-terminal q tm open oa && fail "open: a missing terminal should fail" || ok "open: missing terminal fails"
-tmux kill-server 2>/dev/null
+kill_tmux
 
 # --- kill-all asks first ----------------------------------------------------
 q tm create keep
@@ -205,7 +207,7 @@ for s in bash zsh fish; do [ -n "$(tm completion $s)" ] || fail "completion $s p
 q tm completion tcsh && fail "completion: unknown shell should fail" || ok "completion: prints bash/zsh/fish, refuses others"
 if command -v zsh >/dev/null; then check "zsh completion parses" zsh -n "$REPO/completions/_tm"; fi
 if command -v fish >/dev/null; then check "fish completion parses" fish -n "$REPO/completions/tm.fish"; fi
-tmux kill-server 2>/dev/null
+kill_tmux
 
 # --- boot: a copy of the unit with this machine's tmux path ----------------
 # systemctl/loginctl are stubbed: CI has no user systemd, and we only check what lands on disk.
@@ -300,7 +302,7 @@ echo y | q pt uninstall
 rm -f "$ui_dest"
 [ -L "$HOME/.local/bin/tm" ] && ok "ui-install tests left the real tm link alone" || { fail "tm link lost"; q tm link; }
 
-tmux kill-server 2>/dev/null
+kill_tmux
 
 # --- package mode: tm run from a .deb (/usr/share/brasa), nothing from the network ----------------
 # A copy of the repo with the marker the package carries and the three plugins as the package has them:
@@ -369,7 +371,7 @@ if command -v git >/dev/null; then
   [ ! -e "$WORK/nogit.log" ] && ok "package: git was never run" || fail "package: git was run: $(cat "$WORK/nogit.log")"
   echo y | q pk uninstall
   [ ! -e "$ph/.tmux.conf" ] && [ -d "$ph/.tmux/plugins/tpm" ] && ok "package: uninstall removes the conf link, keeps the plugins" || fail "package: uninstall"
-  env TMUX_TMPDIR="$WORK/pkg-tmux" tmux kill-server 2>/dev/null
+  kill_tmux "$WORK/pkg-tmux"
 fi
 
 # --- pre-push hook: no personal data or secrets in a push -------------------
@@ -427,7 +429,7 @@ echo "args:\$*" >> "$WORK/claude.log"
 sleep 600
 EOS
 chmod +x "$WORK/fakebin/claude"
-tmux kill-server 2>/dev/null
+kill_tmux
 id_a=aaaaaaaa-1111-2222-3333-444444444444
 echo "$id_a" > "$WORK/claude-id"
 tmux new-session -d -s c1 -c "$WORK"
@@ -503,7 +505,7 @@ line() { grep -P "^pane\t$1\t" "$WORK/saves/new.txt"; }
 diff <(grep -v '^pane' "$WORK/saves/orig.txt") <(grep -v '^pane' "$WORK/saves/new.txt") >/dev/null \
   && ok "save hook: window and state lines untouched" || fail "save hook: changed other lines"
 q tm _save-hook "$WORK/saves/missing.txt" && ok "save hook: a missing file is a no-op" || fail "save hook: failed on a missing file"
-tmux kill-server 2>/dev/null
+kill_tmux
 : > "$WORK/claude.log"; rm -rf "$HOME/.claude"
 
 # --- ls shows the folder, create warns about ~ ------------------------------
@@ -515,7 +517,7 @@ echo "$out" | grep -q "starts in ~" && ok "create without DIR in ~: warns" || fa
 tm ls | grep -q "inhome: .*, ~$" && ok "ls: shows ~ for the home folder" || fail "ls: home not shown as ~"
 out=$(cd "$WORK" && tm create elsewhere 2>&1)
 echo "$out" | grep -q "starts in ~" && fail "create outside ~: warned anyway" || ok "create without DIR outside ~: no warning"
-tmux kill-server 2>/dev/null
+kill_tmux
 
 # --- ui: the brasa window opens through this tm, on a desktop ---------------
 # A fake brasa logs what it got. tm ui starts it detached and returns: no terminal needed.
@@ -574,7 +576,7 @@ if [ "${RUN_NETWORK:-0}" = 1 ]; then
   stop_save() { nolocale sh -c "$(unit_cmd ExecStop)"; }
   # continuum skips the restore when any other tmux process is around (it counts them),
   # so a server that is still exiting would make a restore test flaky: wait for it to be gone.
-  no_tmux() { tmux kill-server 2>/dev/null; wait_for "! pgrep -u $(id -u) '^tmux' >/dev/null"; }
+  no_tmux() { kill_tmux; wait_for "! pgrep -u $(id -u) '^tmux' >/dev/null"; }
   no_tmux
   nolocale sh -c "$(unit_cmd ExecStart)"
   tmux rename-session -t =0 work && tmux send-keys -t =work: "cd '$WORK' && claude" Enter
@@ -591,7 +593,7 @@ if [ "${RUN_NETWORK:-0}" = 1 ]; then
     [ -s "$XDG_DATA_HOME/tmux/resurrect/last" ] || burst="last gone: $(readlink "$XDG_DATA_HOME/tmux/resurrect/last")"
   done
   [ "$burst" = ok ] && saved && ok "saves in the same second keep 'last' on a real save" || fail "same-second saves: $burst"
-  tmux kill-server 2>/dev/null
+  kill_tmux
   # The boot service start: a bare server, continuum restores the save into it.
   nolocale sh -c "$(unit_cmd ExecStart)"
   wait_for "tmux has-session -t =work 2>/dev/null" && ok "restore at server start (continuum, no locale)" || fail "work not restored at start"
@@ -657,7 +659,7 @@ if [ "${RUN_NETWORK:-0}" = 1 ]; then
     && [ -z "$(find "$XDG_DATA_HOME/tmux/resurrect" -maxdepth 1 -name 'tmux_resurrect_*.txt' -empty)" ] \
     && ok "boot service stop with no server: no empty save, last kept" \
     || fail "ExecStop with no server: last -> $(readlink "$XDG_DATA_HOME/tmux/resurrect/last") (was $good_last)"
-  tmux kill-server 2>/dev/null
+  kill_tmux
 fi
 
 # --- release preparation (packaging/prepare-release.sh): the bump the release workflow then checks ---

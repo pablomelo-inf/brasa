@@ -20,7 +20,8 @@ if [ -n "$(find "$REPO/ui/src" -newer "$bin" -print -quit)" ]; then
   echo "Note: ui/src is newer than the built window; run make ui to see the latest." >&2
 fi
 w=$(mktemp -d)
-trap 'TMUX_TMPDIR=$w tmux kill-server 2>/dev/null; rm -rf "$w"' EXIT
+# -S: only this script's own server, whatever $TMUX says.
+trap 'tmux -S "$w/tmux-$(id -u)/default" kill-server 2>/dev/null; rm -rf "$w"' EXIT
 export TMUX_TMPDIR=$w
 unset TMUX TMUX_PANE
 # The window opens on its list (not on the setup assistant) when ~/.tmux.conf is the project's, and in Portuguese.
