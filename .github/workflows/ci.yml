@@ -71,3 +71,7 @@ jobs:
         env:
           UBUNTU: ${{ matrix.ubuntu }}
         run: RUN_NETWORK=1 make --no-print-directory docker-test UBUNTU="$UBUNTU"
+      - name: The APT repository (throwaway key), used with apt in Ubuntu ${{ matrix.ubuntu }}
+        env:
+          UBUNTU: ${{ matrix.ubuntu }}
+        run: make --no-print-directory apt-test UBUNTU="$UBUNTU"

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `packaging/apt.sh` builds the signed APT repository of the releases (`dists/stable` with `InRelease` and `Release.gpg`, a `pool` with the 3 newest versions per architecture, the public key) with `apt-ftparchive` and `gpg` only, and `make apt-test` checks it with a throwaway key: layout, signatures, and `apt update`, `install`, `upgrade` and `remove` in clean Ubuntu 22.04 and 24.04, plus the refusal of a tampered index and of a key that did not sign it. Nothing is published yet: the signing key and the release workflow come next.
+
 ## 3.2.0
 
 - brasa: the bell of a program (`printf '\a'`, a finished build) flashes the terminal's screen briefly (no sound), and an input method (IBus, Fcitx: Chinese, Japanese, Korean, dead keys) works in the terminal: what it is composing is shown at the cursor, its candidate window opens there, and the committed text is typed.
