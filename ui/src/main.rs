@@ -5,6 +5,7 @@ mod app;
 mod attention;
 mod config;
 mod engine;
+mod fonts;
 mod i18n;
 mod logic;
 mod terminal;
@@ -65,6 +66,7 @@ fn main() -> eframe::Result {
         "brasa",
         native,
         Box::new(|cc| {
+            fonts::install(&cc.egui_ctx);
             app::theme(&cc.egui_ctx);
             Ok(Box::new(app::BrasaApp::new(Arc::new(engine::Tm), opts)))
         }),
