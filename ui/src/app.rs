@@ -5,7 +5,7 @@ use crate::attention::{self, Config as AttentionConfig, Reason, Track};
 use crate::config;
 use crate::engine::{Action, Engine};
 use crate::i18n::{Lang, Texts, fill};
-use crate::logic::{self, Age};
+use crate::logic::{self, Age, Show};
 use crate::terminal::{Search, Terminal};
 use crate::tmux::Session;
 use crate::wizard::{Assistant, Page, Progress};
@@ -110,6 +110,8 @@ pub struct BrasaApp {
     focused: bool,
     /// How many wait, as the window title last said.
     titled: usize,
+    /// The list's state filter: all, in use or free.
+    show: Show,
     /// Tell the desktop when a session waits and the window is behind.
     notify: bool,
     status: Status,
@@ -195,6 +197,7 @@ impl BrasaApp {
             list_hovered: false,
             focused: true,
             titled: 0,
+            show: Show::default(),
             notify,
             status: Status {
                 text: lang.texts().hint.to_string(),
@@ -235,8 +238,17 @@ impl BrasaApp {
         self.list_order
             .iter()
             .filter_map(|n| self.sessions.iter().find(|s| &s.name == n))
-            .filter(|s| logic::matches(s, &f))
+            .filter(|s| logic::matches(s, &f) && logic::in_state(s, self.show))
             .collect()
+    }
+
+    /// After the list changes (a filter): the selection stays if it is still shown, else the first shown.
+    fn keep_selection_shown(&mut self) {
+        let keep = logic::keep_selection(&self.shown(), self.selected.as_deref());
+        if keep != self.selected {
+            self.selected = keep;
+            self.load_preview();
+        }
     }
 
     /// Puts what waits for the user first (the mouse over the list holds the order still).
@@ -855,12 +867,27 @@ impl BrasaApp {
         ui.add_space(6.0);
         let focus = std::mem::take(&mut self.focus_filter);
         if field(ui, t.filter, &mut self.filter, focus, f32::INFINITY).changed() {
-            let keep = logic::keep_selection(&self.shown(), self.selected.as_deref());
-            if keep != self.selected {
-                self.selected = keep;
-                self.load_preview();
-            }
+            self.keep_selection_shown();
         }
+        ui.add_space(4.0);
+        let c = logic::counts(&self.sessions);
+        ui.horizontal(|ui| {
+            for (show, name, n) in [
+                (Show::All, t.show_all, c.total),
+                (Show::InUse, t.show_in_use, c.live),
+                (Show::Free, t.show_free, c.free),
+            ] {
+                let chosen = ui.add(egui::Button::selectable(
+                    self.show == show,
+                    format!("{name} {n}"),
+                ));
+                if chosen.clicked() && self.show != show {
+                    self.show = show;
+                    self.keep_selection_shown();
+                }
+            }
+        });
+        ui.add_space(4.0);
         let shown: Vec<Session> = self.shown().into_iter().cloned().collect();
         if shown.is_empty() {
             let text = if self.sessions.is_empty() {
@@ -1955,6 +1982,61 @@ mod tests {
                 vec!["save"]
             ]
         );
+    }
+
+    #[test]
+    fn the_state_filter_shows_all_in_use_or_free_sessions_with_their_counts() {
+        // "a" is the one in use (the first of the fake).
+        let f = fake(&["a", "b", "c"]);
+        let mut h = english("state-filter", f.clone());
+        assert_eq!(listed(&h), ["a", "b", "c"]);
+        h.get_by_label("All 3");
+        h.get_by_label("In use 1");
+        h.get_by_label("Free 2");
+        click(&mut h, "Free 2");
+        assert_eq!(listed(&h), ["b", "c"]);
+        click(&mut h, "In use 1");
+        assert_eq!(listed(&h), ["a"]);
+        click(&mut h, "All 3");
+        assert_eq!(listed(&h), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn the_selection_follows_when_the_state_filter_hides_it() {
+        let f = fake(&["a", "b", "c"]);
+        let mut h = english("state-selection", f.clone());
+        assert!(h.query_by_label("screen of a").is_some());
+        click(&mut h, "Free 2");
+        assert!(
+            h.query_by_label("screen of b").is_some(),
+            "the first one shown"
+        );
+        assert!(h.query_by_label("screen of a").is_none());
+    }
+
+    #[test]
+    fn the_state_filter_works_with_the_text_filter_and_says_when_nothing_fits() {
+        let f = fake(&["a", "b", "c"]);
+        let mut h = english("state-text", f.clone());
+        click(&mut h, "Free 2");
+        let field = h.get_by_label("Filter sessions");
+        field.focus();
+        h.get_by_label("Filter sessions").type_text("c");
+        h.run();
+        assert_eq!(listed(&h), ["c"]);
+        // Only "a" is in use, and it does not match "c": nothing fits.
+        click(&mut h, "In use 1");
+        assert!(listed(&h).is_empty());
+        h.get_by_label("No session matches the filter.");
+    }
+
+    #[test]
+    fn the_state_filter_in_portuguese() {
+        let f = fake(&["a", "b"]);
+        let h = window(f, lang_file("state-pt", Some("pt")), None);
+        h.get_by_label("Todas 2");
+        h.get_by_label("Em uso 1");
+        h.get_by_label("Livres 1");
     }
 
     #[test]

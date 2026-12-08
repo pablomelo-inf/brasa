@@ -2,6 +2,24 @@
 
 use crate::tmux::Session;
 
+/// Which sessions the list shows by state: all, only those in use (some terminal shows them) or only the free.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Show {
+    #[default]
+    All,
+    InUse,
+    Free,
+}
+
+/// Whether S is of the state SHOW asks for.
+pub fn in_state(s: &Session, show: Show) -> bool {
+    match show {
+        Show::All => true,
+        Show::InUse => s.attached(),
+        Show::Free => !s.attached(),
+    }
+}
+
 /// Whether S's name or folder contains FILTER_LOWER, as plain text and in any case (the filter already in
 /// lower case; an empty one matches all).
 pub fn matches(s: &Session, filter_lower: &str) -> bool {
@@ -123,6 +141,25 @@ mod tests {
 
     fn names(v: &[&Session]) -> Vec<String> {
         v.iter().map(|s| s.name.clone()).collect()
+    }
+
+    #[test]
+    fn the_state_filter_separates_sessions_in_use_from_free_ones() {
+        let l = [
+            s("api", "~/work", true),
+            s("book", "~/b", false),
+            s("notes", "~/n", false),
+        ];
+        let names = |show: Show| -> Vec<&str> {
+            l.iter()
+                .filter(|x| in_state(x, show))
+                .map(|x| x.name.as_str())
+                .collect()
+        };
+        assert_eq!(names(Show::All), ["api", "book", "notes"]);
+        assert_eq!(names(Show::InUse), ["api"]);
+        assert_eq!(names(Show::Free), ["book", "notes"]);
+        assert_eq!(Show::default(), Show::All);
     }
 
     #[test]
