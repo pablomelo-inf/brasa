@@ -41,6 +41,10 @@ pub struct Terminal {
     size: (u16, u16),
     /// A cell's size where it was last drawn (for the mouse).
     cell: egui::Vec2,
+    /// What opens a web address (the browser; replaced in tests).
+    opener: Arc<dyn Fn(&str) + Send + Sync>,
+    /// The cells of the address under the pointer while Ctrl is held: drawn underlined.
+    hint: Vec<Point>,
 }
 
 /// What the PTY's thread tells the window.
@@ -87,6 +91,137 @@ const SCREEN: Color32 = Color32::from_rgb(0x12, 0x13, 0x17);
 const TEXT: Color32 = Color32::from_rgb(0xd6, 0xd7, 0xdc);
 const CURSOR: Color32 = Color32::from_rgb(0xfa, 0xb0, 0x05);
 const SELECTION: Color32 = Color32::from_rgb(0x8a, 0x3c, 0x0c);
+
+/// Whether URL may be handed to the browser: a web address and nothing else (the text comes from the
+/// terminal, so it is not trusted: no other scheme, no spaces or control characters, nothing that
+/// could pass as an option).
+fn openable(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"));
+    rest.is_some_and(|r| !r.is_empty() && !url.chars().any(|c| c.is_whitespace() || c.is_control()))
+}
+
+/// The character ranges of the web addresses in TEXT: from `http://` or `https://` up to a space or a
+/// delimiter, without the punctuation that follows an address in prose.
+fn find_links(text: &str) -> Vec<std::ops::Range<usize>> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let rest: String = chars[i..chars.len().min(i + 8)].iter().collect();
+        let scheme = ["https://", "http://"]
+            .into_iter()
+            .find(|s| rest.starts_with(s))
+            .map(str::len);
+        let Some(scheme) = scheme else {
+            i += 1;
+            continue;
+        };
+        let stop = |c: char| c.is_whitespace() || c.is_control() || "<>\"`{}|\\^".contains(c);
+        let mut end = i + scheme;
+        while end < chars.len() && !stop(chars[end]) {
+            end += 1;
+        }
+        // Trailing punctuation belongs to the sentence; a closing bracket only if it has no opener.
+        while end > i + scheme {
+            let last = chars[end - 1];
+            let opener = match last {
+                ')' => Some('('),
+                ']' => Some('['),
+                '\'' | '.' | ',' | ';' | ':' | '!' | '?' => None,
+                _ => break,
+            };
+            let unbalanced = opener.is_none_or(|o| {
+                let body = &chars[i..end];
+                body.iter().filter(|c| **c == last).count()
+                    > body.iter().filter(|c| **c == o).count()
+            });
+            if !unbalanced {
+                break;
+            }
+            end -= 1;
+        }
+        if end > i + scheme {
+            found.push(i..end);
+        }
+        i = end.max(i + 1);
+    }
+    found
+}
+
+/// The web address under POINT in TERM: the explicit hyperlink of the cell (OSC 8) or an address written in
+/// the text, which may run over several rows when the line was wrapped. None if it is not openable.
+fn link_in_term(term: &Term<Listener>, point: Point) -> Option<(String, Vec<Point>)> {
+    let grid = term.grid();
+    let rows = term.screen_lines() as i32;
+    let last = Column(term.columns() - 1);
+    if let Some(link) = grid[point].hyperlink() {
+        let uri = link.uri().to_string();
+        // The cells sharing the link on this row.
+        let cells = (0..term.columns())
+            .map(|c| Point::new(point.line, Column(c)))
+            .filter(|p| grid[*p].hyperlink().is_some_and(|l| l == link))
+            .collect();
+        return openable(&uri).then_some((uri, cells));
+    }
+    // The logical line: the rows joined while one ends with the wrap flag.
+    let wraps = |line: i32| {
+        grid[Point::new(Line(line), last)]
+            .flags
+            .contains(Flags::WRAPLINE)
+    };
+    let mut first = point.line.0;
+    while first > 0 && wraps(first - 1) {
+        first -= 1;
+    }
+    let mut end = point.line.0;
+    while end + 1 < rows && wraps(end) {
+        end += 1;
+    }
+    let mut text = String::new();
+    let mut at = Vec::new();
+    for line in first..=end {
+        for col in 0..term.columns() {
+            let p = Point::new(Line(line), Column(col));
+            let cell = &grid[p];
+            if cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            text.push(cell.c);
+            at.push(p);
+        }
+    }
+    let range = find_links(&text).into_iter().find(|r| {
+        at.get(r.clone())
+            .is_some_and(|cells| cells.contains(&point))
+    })?;
+    let url: String = text.chars().skip(range.start).take(range.len()).collect();
+    openable(&url).then(|| (url, at[range].to_vec()))
+}
+
+/// Starts the browser on URL, if it is a web address; it does not wait for it and shows no errors.
+fn open_in_browser(url: &str) {
+    if !openable(url) {
+        return;
+    }
+    // One argument, no shell: the address cannot become a command.
+    if let Ok(mut child) = std::process::Command::new("xdg-open")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        // Reaped in the background so it does not stay a zombie.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
 
 /// Cells next to each other on a line with the same colors, drawn together.
 #[derive(Default)]
@@ -201,6 +336,8 @@ impl Terminal {
             pid,
             size,
             cell: egui::vec2(8.0, 16.0),
+            opener: Arc::new(open_in_browser),
+            hint: Vec::new(),
         })
     }
 
@@ -369,6 +506,11 @@ impl Terminal {
         }
     }
 
+    /// The web address under POINT, with the cells it covers (see `link_in_term`).
+    fn link_at(&self, point: Point) -> Option<(String, Vec<Point>)> {
+        link_in_term(&self.term.lock(), point)
+    }
+
     /// A click takes the keyboard; a drag selects, a double click selects a word.
     fn mouse(&mut self, ui: &egui::Ui, resp: &egui::Response, origin: egui::Pos2) {
         let primary = egui::PointerButton::Primary;
@@ -377,6 +519,21 @@ impl Terminal {
             resp.request_focus();
         }
         let (press, now) = ui.input(|i| (i.pointer.press_origin(), i.pointer.interact_pos()));
+        // Ctrl over an address: it is a link (underlined, a hand), and a click opens it.
+        self.hint.clear();
+        if ui.input(|i| i.modifiers.ctrl)
+            && let Some(link) = ui
+                .input(|i| i.pointer.hover_pos())
+                .filter(|p| resp.rect.contains(*p))
+                .and_then(|p| self.link_at(at(p).0))
+        {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            self.hint = link.1;
+            if resp.clicked() {
+                (self.opener)(&link.0);
+                return;
+            }
+        }
         if resp.double_clicked() {
             if let Some((point, side)) = now.map(at) {
                 self.select(point, side, SelectionType::Semantic);
@@ -481,6 +638,13 @@ impl Terminal {
             };
         }
         run.draw(&p, at(run.line, run.col), cell, font);
+        for point in &self.hint {
+            let from = at(point.line.0, point.column.0) + egui::vec2(0.0, cell.y - 2.0);
+            p.line_segment(
+                [from, from + egui::vec2(cell.x, 0.0)],
+                egui::Stroke::new(1.0, CURSOR),
+            );
+        }
         let cursor = content.cursor;
         if cursor.shape != CursorShape::Hidden {
             let r = egui::Rect::from_min_size(at(cursor.point.line.0, cursor.point.column.0), cell);
@@ -1084,6 +1248,201 @@ mod tests {
             modifiers: Modifiers::NONE,
         };
         assert_eq!(sent(up), None);
+    }
+
+    #[test]
+    fn finds_web_addresses_in_text() {
+        let found = |t: &str| -> Vec<String> {
+            find_links(t)
+                .into_iter()
+                .map(|r| t.chars().skip(r.start).take(r.len()).collect())
+                .collect()
+        };
+        assert_eq!(
+            found("see https://example.com/a?b=1#c now"),
+            ["https://example.com/a?b=1#c"]
+        );
+        assert_eq!(
+            found("http://a.io and https://b.io/x"),
+            ["http://a.io", "https://b.io/x"]
+        );
+        // Punctuation around the address is not part of it.
+        assert_eq!(found("(https://example.com/x)"), ["https://example.com/x"]);
+        assert_eq!(found("go to https://example.com."), ["https://example.com"]);
+        assert_eq!(
+            found("<https://example.com/x>, ok"),
+            ["https://example.com/x"]
+        );
+        assert_eq!(
+            found("\"https://example.com/x\";"),
+            ["https://example.com/x"]
+        );
+        // A parenthesis that belongs to the address stays.
+        assert_eq!(
+            found("https://en.wikipedia.org/wiki/Rust_(language)"),
+            ["https://en.wikipedia.org/wiki/Rust_(language)"]
+        );
+        assert_eq!(found("[x](https://e.com/a)"), ["https://e.com/a"]);
+        // Not an address: no host, or another scheme.
+        assert!(found("https:// and http://").is_empty());
+        assert!(found("ftp://example.com javascript:alert(1)").is_empty());
+        assert!(found("nothing here").is_empty());
+        // Columns count characters, not bytes.
+        assert_eq!(find_links("é https://a.io"), vec![2..14]);
+    }
+
+    #[test]
+    fn only_web_addresses_are_opened() {
+        assert!(openable("https://example.com/x"));
+        assert!(openable("http://example.com"));
+        for bad in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "ftp://example.com",
+            "-o/tmp/x",
+            "--help",
+            "https://",
+            "",
+            "https://exa mple.com",
+            "https://example.com\n--version",
+        ] {
+            assert!(!openable(bad), "{bad:?}");
+        }
+    }
+
+    /// A session that printed LINE (with printf's FORMAT: `%s` as is, `%b` with escapes), in a window.
+    fn printed_window(
+        s: &Server,
+        format: &str,
+        line: &str,
+    ) -> egui_kittest::Harness<'static, Terminal> {
+        use egui_kittest::Harness;
+        let t = Terminal::attach("one", &s.env, (80, 24), None).unwrap();
+        until("the session's screen", &t, |x| x.contains("hello-from-one"));
+        t.send(format!("printf '{format}\\n' '{line}'\r").into_bytes());
+        until("the line", &t, |x| x.contains("LINK-DONE"));
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(640.0, 400.0))
+            .build_ui_state(|ui, t: &mut Terminal| _ = t.show(ui, "Terminal"), t);
+        h.step();
+        h.step();
+        h
+    }
+
+    fn link_window(s: &Server, line: &str) -> egui_kittest::Harness<'static, Terminal> {
+        printed_window(s, "%s", line)
+    }
+
+    /// The center of the window's cell at COL, ROW (1-based).
+    fn cell_center(h: &egui_kittest::Harness<'static, Terminal>, col: u16, row: u16) -> egui::Pos2 {
+        use egui_kittest::kittest::Queryable;
+        let r = h.get_by_label("Terminal").rect();
+        let c = h.state().cell;
+        r.min + egui::vec2((col as f32 - 0.5) * c.x, (row as f32 - 0.5) * c.y)
+    }
+
+    /// The window's cell holding the first character of TEXT on the screen.
+    fn find_cell(h: &egui_kittest::Harness<'static, Terminal>, text: &str) -> (u16, u16) {
+        let screen = h.state().text();
+        let lines: Vec<&str> = screen.lines().collect();
+        let row = lines
+            .iter()
+            .rposition(|l| l.contains(text))
+            .expect("the text is on the screen");
+        let line = lines[row];
+        let col = line.find(text).unwrap();
+        (line[..col].chars().count() as u16 + 1, row as u16 + 1)
+    }
+
+    fn opened_by(h: &mut egui_kittest::Harness<'static, Terminal>) -> Arc<Mutex<Vec<String>>> {
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let sink = opened.clone();
+        h.state_mut().opener =
+            Arc::new(move |url: &str| sink.lock().unwrap().push(url.to_string()));
+        opened
+    }
+
+    fn click_with(h: &mut egui_kittest::Harness<'static, Terminal>, at: egui::Pos2, m: Modifiers) {
+        h.event(Event::ModifiersChanged(m));
+        h.event(Event::PointerMoved(at));
+        h.step();
+        for pressed in [true, false] {
+            h.event(Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: m,
+            });
+            h.step();
+        }
+        h.event(Event::ModifiersChanged(Modifiers::NONE));
+        h.step();
+    }
+
+    #[test]
+    fn ctrl_click_opens_the_address_under_the_pointer() {
+        let s = Server::new("link-click");
+        s.session("one", "hello-from-one");
+        let mut h = link_window(&s, "docs: https://example.com/guide?x=1 (LINK-DONE)");
+        let opened = opened_by(&mut h);
+        let (col, row) = find_cell(&h, "https://");
+        // Over the address, with Ctrl.
+        let inside = cell_center(&h, col + 10, row);
+        click_with(&mut h, inside, Modifiers::CTRL);
+        assert_eq!(*opened.lock().unwrap(), ["https://example.com/guide?x=1"]);
+        // Without Ctrl a click only clicks.
+        click_with(&mut h, inside, Modifiers::NONE);
+        // Ctrl elsewhere on the line opens nothing.
+        let elsewhere = cell_center(&h, 2, row);
+        click_with(&mut h, elsewhere, Modifiers::CTRL);
+        assert_eq!(opened.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_address_wrapped_over_two_rows_is_one_link() {
+        let s = Server::new("link-wrap");
+        s.session("one", "hello-from-one");
+        let long = format!("https://example.com/{}", "a".repeat(90));
+        let mut h = link_window(&s, &format!("{long} LINK-DONE"));
+        let opened = opened_by(&mut h);
+        let (col, row) = find_cell(&h, "https://");
+        // The click lands on the second row of the address.
+        let second_row = cell_center(&h, col + 3, row + 1);
+        click_with(&mut h, second_row, Modifiers::CTRL);
+        assert_eq!(*opened.lock().unwrap(), [long]);
+    }
+
+    /// The address under POINT of a terminal that was sent BYTES (no tmux in between).
+    fn link_in(bytes: &[u8], point: Point) -> Option<String> {
+        use alacritty_terminal::vte::ansi::Processor;
+        let mut term = Term::new(
+            Config::default(),
+            &Size(40, 5),
+            Listener(Arc::new(Shared::default())),
+        );
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut term, bytes);
+        link_in_term(&term, point).map(|l| l.0)
+    }
+
+    #[test]
+    fn an_explicit_hyperlink_opens_its_target_not_its_text() {
+        // OSC 8: the text says one thing, the link another.
+        let bytes = b"\x1b]8;id=a;https://target.example/page\x1b\\click\x1b]8;;\x1b\\ end";
+        let at = |col| Point::new(Line(0), Column(col));
+        assert_eq!(
+            link_in(bytes, at(1)).as_deref(),
+            Some("https://target.example/page")
+        );
+        assert_eq!(link_in(bytes, at(7)), None, "past the link");
+    }
+
+    #[test]
+    fn an_explicit_hyperlink_to_another_scheme_is_not_opened() {
+        let bytes = b"\x1b]8;;file:///etc/passwd\x1b\\click\x1b]8;;\x1b\\";
+        assert_eq!(link_in(bytes, Point::new(Line(0), Column(1))), None);
+        let bytes = b"\x1b]8;;javascript:alert(1)\x1b\\click\x1b]8;;\x1b\\";
+        assert_eq!(link_in(bytes, Point::new(Line(0), Column(1))), None);
     }
 
     #[test]
