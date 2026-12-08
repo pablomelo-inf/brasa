@@ -45,6 +45,8 @@ pub struct Terminal {
     /// Where the screen is in tmux's history (the scroll bar), and when tmux was last asked.
     history: Option<History>,
     history_at: Instant,
+    /// Where in the thumb it was grabbed, as a fraction of the track: it stays under the pointer.
+    grab: f32,
 }
 
 /// What the PTY's thread tells the window.
@@ -94,6 +96,8 @@ const SELECTION: Color32 = Color32::from_rgb(0x8a, 0x3c, 0x0c);
 /// How often the scroll bar asks tmux where the screen is in the history, and how soon after the wheel.
 const HISTORY_EVERY: Duration = Duration::from_millis(500);
 const HISTORY_AFTER_WHEEL: Duration = Duration::from_millis(120);
+/// The scroll bar's width, at the right edge of the terminal (the text never runs under it).
+const BAR: f32 = 12.0;
 /// The shortest the bar's thumb gets, as a fraction of the track, so it can always be seen and hit.
 pub const MIN_THUMB: f32 = 0.06;
 
@@ -212,6 +216,7 @@ impl Terminal {
             cell: egui::vec2(8.0, 16.0),
             history: None,
             history_at: Instant::now() - HISTORY_EVERY,
+            grab: 0.0,
         })
     }
 
@@ -308,6 +313,34 @@ impl Terminal {
     }
 
     /// tmux attach ended: the session was killed or this client detached.
+    /// Whether the program in the terminal (tmux) asked for mouse events.
+    pub fn mouse_on(&self) -> bool {
+        let mode = *self.term.lock().mode();
+        mode.intersects(TermMode::MOUSE_MODE) && mode.contains(TermMode::SGR_MOUSE)
+    }
+
+    /// Scrolls the session to POSITION lines up from the live screen (0: the live screen itself), in
+    /// tmux's copy mode; past the oldest line it stops at the oldest.
+    pub fn scroll_to(&self, position: u32) {
+        let target = format!("={}:", self.session);
+        if position == 0 {
+            // Outside copy mode tmux says "not in a mode": nothing to do.
+            let _ = self.tmux(&["send-keys", "-t", &target, "-X", "cancel"]);
+        } else {
+            let _ = self.tmux(&["copy-mode", "-e", "-t", &target]);
+            let line = position.to_string();
+            let _ = self.tmux(&["send-keys", "-t", &target, "-X", "goto-line", &line]);
+        }
+    }
+
+    /// The scroll bar's track inside the terminal's rectangle RECT: its right edge.
+    pub fn track(rect: egui::Rect) -> egui::Rect {
+        egui::Rect::from_min_max(
+            egui::pos2(rect.right() - BAR, rect.top() + 2.0),
+            egui::pos2(rect.right(), rect.bottom() - 2.0),
+        )
+    }
+
     pub fn exited(&self) -> bool {
         self.shared.exited.load(Ordering::SeqCst)
     }
@@ -339,7 +372,7 @@ impl Terminal {
             .lock()
             .unwrap()
             .get_or_insert_with(|| ui.ctx().clone());
-        self.resize(fit(rect.size(), cell));
+        self.resize(fit(egui::vec2(rect.width() - BAR, rect.height()), cell));
         self.mouse(ui, &resp, rect.min);
         let focused = resp.has_focus();
         if focused {
@@ -353,7 +386,11 @@ impl Terminal {
             ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, all));
             self.keyboard(ui);
         }
-        let scrolled = resp.hovered() && self.wheel(ui, rect, cell);
+        // The wheel also over the scroll bar, which sits on top of the screen.
+        let over = ui
+            .input(|i| i.pointer.hover_pos())
+            .is_some_and(|p| rect.contains(p));
+        let scrolled = over && self.wheel(ui, rect, cell);
         if scrolled {
             // Soon, not at once: tmux has to scroll first.
             self.history_at = Instant::now() - HISTORY_EVERY + HISTORY_AFTER_WHEEL;
@@ -364,7 +401,7 @@ impl Terminal {
         }
         ui.ctx().request_repaint_after(HISTORY_EVERY);
         self.paint(ui, rect, cell, &font, focused);
-        self.scrollbar(ui, rect);
+        self.scrollbar(ui, rect, resp.id);
         resp
     }
 
@@ -436,41 +473,94 @@ impl Terminal {
             });
             (lines.sum::<f32>(), i.pointer.hover_pos())
         });
-        let mode = *self.term.lock().mode();
-        if dy == 0.0
-            || !mode.intersects(TermMode::MOUSE_MODE)
-            || !mode.contains(TermMode::SGR_MOUSE)
-        {
+        if dy == 0.0 {
             return false;
         }
-        let at = pos.unwrap_or(rect.min) - rect.min;
-        let col = (at.x / cell.x) as u32 + 1;
-        let row = (at.y / cell.y) as u32 + 1;
-        let button = if dy > 0.0 { 64 } else { 65 };
         let lines = (dy.abs().round() as u32).clamp(1, 10);
+        if !self.mouse_on() {
+            // tmux without "set -g mouse on" never asked for mouse events: the window scrolls its history
+            // itself, in copy mode (-e: it ends by itself at the bottom).
+            self.scroll_history(dy > 0.0, lines);
+            return true;
+        }
+        let at = pos.unwrap_or(rect.min) - rect.min;
+        // Over the scroll bar or the margin the pointer is past the text: tmux ignores a spot outside its pane.
+        let col = ((at.x / cell.x).max(0.0) as u32 + 1).min(self.size.0 as u32);
+        let row = ((at.y / cell.y).max(0.0) as u32 + 1).min(self.size.1 as u32);
+        let button = if dy > 0.0 { 64 } else { 65 };
         let event = format!("\x1b[<{button};{col};{row}M").repeat(lines as usize);
         self.send(event.into_bytes());
         true
     }
 
-    /// The thin bar on the right edge: where the screen is in tmux's history. Shown only when there is
-    /// a history to scroll.
-    fn scrollbar(&self, ui: &egui::Ui, rect: egui::Rect) {
-        let Some((top, len)) = self.history.and_then(|h| thumb(&h, self.size.1)) else {
+    /// The scroll bar on the right edge, as in VS Code: the thumb is where the screen is in tmux's history,
+    /// brighter under the pointer; drag it, or click the track to go there. Shown only when there is a
+    /// history to scroll.
+    fn scrollbar(&mut self, ui: &egui::Ui, rect: egui::Rect, id: egui::Id) {
+        let rows = self.size.1;
+        let Some(hist) = self.history else {
             return;
         };
-        let track = egui::Rect::from_min_max(
-            egui::pos2(rect.right() - 7.0, rect.top() + 2.0),
-            egui::pos2(rect.right() - 2.0, rect.bottom() - 2.0),
-        );
+        let Some((top, len)) = thumb(&hist, rows) else {
+            return;
+        };
+        let track = Self::track(rect);
+        let bar = ui.interact(track, id.with("scrollbar"), egui::Sense::click_and_drag());
+        let at = |p: egui::Pos2| (p.y - track.top()) / track.height();
+        if bar.drag_started() || bar.clicked() {
+            // Grabbing the thumb keeps the spot grabbed; the track elsewhere centres the thumb on the pointer.
+            let origin = ui.input(|i| i.pointer.press_origin());
+            if let Some(f) = origin.or(bar.interact_pointer_pos()).map(at) {
+                self.grab = if (top..=top + len).contains(&f) {
+                    f - top
+                } else {
+                    len / 2.0
+                };
+            }
+        }
+        let pressed = bar.dragged() || bar.drag_started() || bar.clicked();
+        if pressed && let Some(p) = bar.interact_pointer_pos() {
+            let want = position_at(&hist, rows, at(p) - self.grab);
+            if want != hist.position {
+                self.scroll_to(want);
+                self.history = Some(History {
+                    position: want,
+                    ..hist
+                });
+            }
+        }
+        if bar.drag_stopped() || bar.clicked() {
+            self.history_at = Instant::now() - HISTORY_EVERY + HISTORY_AFTER_WHEEL;
+        }
+        let (top, len) = self
+            .history
+            .and_then(|h| thumb(&h, rows))
+            .unwrap_or((top, len));
+        let (track_alpha, thumb_alpha) = match (bar.dragged(), bar.hovered()) {
+            (true, _) => (24, 170),
+            (_, true) => (20, 120),
+            _ => (8, 70),
+        };
         let p = ui.painter_at(rect);
-        p.rect_filled(track, 3.0, Color32::from_white_alpha(10));
+        p.rect_filled(track, 0.0, Color32::from_white_alpha(track_alpha));
         let h = track.height();
         let thumb = egui::Rect::from_min_max(
-            egui::pos2(track.left(), track.top() + top * h),
-            egui::pos2(track.right(), track.top() + (top + len) * h),
+            egui::pos2(track.left() + 2.0, track.top() + top * h),
+            egui::pos2(track.right() - 2.0, track.top() + (top + len) * h),
         );
-        p.rect_filled(thumb, 3.0, Color32::from_white_alpha(90));
+        p.rect_filled(thumb, 3.0, Color32::from_white_alpha(thumb_alpha));
+    }
+
+    /// Scrolls the session's history LINES up or down with tmux's copy mode.
+    fn scroll_history(&self, up: bool, lines: u32) {
+        let target = format!("={}:", self.session);
+        let n = lines.to_string();
+        if up {
+            let _ = self.tmux(&["copy-mode", "-e", "-t", &target]);
+        }
+        // Down, outside copy mode: tmux says "not in a mode", which is nothing to do.
+        let command = if up { "scroll-up" } else { "scroll-down" };
+        let _ = self.tmux(&["send-keys", "-t", &target, "-X", "-N", &n, command]);
     }
 
     /// Runs of cells with the same colors are drawn as one text, each placed at its own column.
@@ -806,15 +896,32 @@ pub fn parse_history(out: &str) -> Option<History> {
     Some(History { size, position })
 }
 
+/// The thumb's length as a fraction of the track: as long as the screen is of the whole text, but never
+/// too small to see and to hit.
+fn thumb_len(h: &History, rows: u16) -> f32 {
+    (rows as f32 / (h.size as f32 + rows as f32)).max(MIN_THUMB)
+}
+
 /// The bar's thumb as fractions of the track, (top, length): as long as the screen is of the whole text,
 /// at the bottom on the live screen and at the top at the oldest line. None with no history.
 pub fn thumb(h: &History, rows: u16) -> Option<(f32, f32)> {
     if h.size == 0 {
         return None;
     }
-    let len = (rows as f32 / (h.size as f32 + rows as f32)).max(MIN_THUMB);
+    let len = thumb_len(h, rows);
     let up = h.position.min(h.size) as f32 / h.size as f32;
     Some(((1.0 - len) * (1.0 - up), len))
+}
+
+/// The inverse of `thumb`: how many lines up from the live screen the view is when the thumb's top is at
+/// TOP (a fraction of the track; outside it, the nearest end).
+pub fn position_at(h: &History, rows: u16, top: f32) -> u32 {
+    if h.size == 0 {
+        return 0;
+    }
+    let room = 1.0 - thumb_len(h, rows);
+    let up = 1.0 - (top / room).clamp(0.0, 1.0);
+    (up * h.size as f32).round() as u32
 }
 
 #[cfg(test)]
@@ -1046,6 +1153,202 @@ mod tests {
         // Huge history: the thumb stays big enough to see and to hit.
         let (_, len) = at(1_000_000, 0, 24).unwrap();
         assert!(len >= MIN_THUMB);
+    }
+
+    /// The tmux scroll position of the session's pane: (in copy mode, lines up from the bottom).
+    fn scrolled(s: &Server) -> (bool, u32) {
+        let out = s.tmux(&[
+            "display",
+            "-p",
+            "-t",
+            "=one:",
+            "#{pane_in_mode} #{scroll_position}",
+        ]);
+        let mut f = out.split_whitespace();
+        let in_mode = f.next() == Some("1");
+        (in_mode, f.next().and_then(|n| n.parse().ok()).unwrap_or(0))
+    }
+
+    fn wheel_event(lines: f32) -> Event {
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, lines),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn dragging_the_thumb_maps_back_to_a_position_in_the_history() {
+        let h = |size, position| History { size, position };
+        for (size, position) in [(100, 0), (100, 100), (100, 37), (5000, 1234), (1, 1)] {
+            let hist = h(size, position);
+            let (top, _) = thumb(&hist, 24).unwrap();
+            assert_eq!(position_at(&hist, 24, top), position, "round trip {hist:?}");
+        }
+        // Past either end of the track stays on it.
+        assert_eq!(
+            position_at(&h(100, 0), 24, -0.5),
+            100,
+            "above the track: the oldest line"
+        );
+        assert_eq!(
+            position_at(&h(100, 0), 24, 2.0),
+            0,
+            "below it: the live screen"
+        );
+        assert_eq!(position_at(&h(0, 0), 24, 0.5), 0, "nothing to scroll");
+    }
+
+    #[test]
+    fn the_session_scrolls_to_a_line_of_its_history() {
+        let s = Server::new("scroll-to");
+        s.session("one", "hello-from-one");
+        let t = Terminal::attach("one", &s.env, (80, 24), None).unwrap();
+        until("the session's screen", &t, |x| x.contains("hello-from-one"));
+        t.send(b"seq 1 200\r".to_vec());
+        until("the output", &t, |x| x.contains("200"));
+        t.scroll_to(50);
+        assert_eq!(scrolled(&s), (true, 50));
+        t.scroll_to(120);
+        assert_eq!(scrolled(&s), (true, 120));
+        // The live screen: copy mode ends.
+        t.scroll_to(0);
+        assert_eq!(scrolled(&s), (false, 0));
+        // Past the oldest line it stops at the oldest.
+        t.scroll_to(1_000_000);
+        let (in_mode, up) = scrolled(&s);
+        assert!(in_mode && up > 100 && up < 1_000_000, "{up}");
+    }
+
+    /// A window on the terminal of a session with 200 lines printed, after the first frame that reads the history.
+    fn scrolled_window(s: &Server) -> egui_kittest::Harness<'static, Terminal> {
+        use egui_kittest::Harness;
+        let t = Terminal::attach("one", &s.env, (80, 24), None).unwrap();
+        until("the session's screen", &t, |x| x.contains("hello-from-one"));
+        t.send(b"seq 1 200\r".to_vec());
+        until("the output", &t, |x| x.contains("200"));
+        if s.tmux(&["show", "-gv", "mouse"]).trim() == "on" {
+            let start = Instant::now();
+            while !t.mouse_on() {
+                assert!(start.elapsed() < Duration::from_secs(10), "no mouse mode");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(640.0, 400.0))
+            .build_ui_state(|ui, t: &mut Terminal| _ = t.show(ui, "Terminal"), t);
+        h.step();
+        h.step();
+        h
+    }
+
+    /// The bar's track, at the right edge of the terminal's rectangle.
+    fn track_of(h: &egui_kittest::Harness<'static, Terminal>) -> egui::Rect {
+        use egui_kittest::kittest::Queryable;
+        let r = h.get_by_label("Terminal").rect();
+        Terminal::track(r)
+    }
+
+    #[test]
+    fn dragging_the_thumb_scrolls_the_history() {
+        let s = Server::new("bar-drag");
+        s.session("one", "hello-from-one");
+        let mut h = scrolled_window(&s);
+        let track = track_of(&h);
+        let (top, len) = thumb(&h.state().history.unwrap(), h.state().size.1).unwrap();
+        // At the bottom: the thumb touches the end of the track. Grab its middle and pull to the top.
+        let grab = egui::pos2(
+            track.center().x,
+            track.top() + (top + len / 2.0) * track.height(),
+        );
+        h.hover_at(grab);
+        h.step();
+        h.drag_at(grab);
+        h.step();
+        for y in [0.6, 0.3, 0.0] {
+            h.hover_at(egui::pos2(
+                track.center().x,
+                track.top() + y * track.height(),
+            ));
+            h.step();
+        }
+        h.drop_at(egui::pos2(track.center().x, track.top()));
+        h.step();
+        let (in_mode, up) = scrolled(&s);
+        let size = h.state().history.unwrap().size;
+        assert!(
+            in_mode && up + 3 >= size,
+            "at the top of the history: {up} of {size}"
+        );
+        // The drag did not select text in the terminal.
+        assert_eq!(h.state().selection_text(), None);
+    }
+
+    #[test]
+    fn clicking_the_track_jumps_there() {
+        let s = Server::new("bar-click");
+        s.session("one", "hello-from-one");
+        let mut h = scrolled_window(&s);
+        let track = track_of(&h);
+        // A click in the upper part of the track, away from the thumb (it is at the bottom).
+        let at = egui::pos2(track.center().x, track.top() + 0.2 * track.height());
+        h.hover_at(at);
+        h.step();
+        h.drag_at(at);
+        h.step();
+        h.drop_at(at);
+        h.step();
+        let (in_mode, up) = scrolled(&s);
+        let size = h.state().history.unwrap().size;
+        assert!(in_mode && up > size / 2, "jumped up: {up} of {size}");
+    }
+
+    #[test]
+    fn the_wheel_scrolls_history_even_when_tmux_has_the_mouse_off() {
+        let s = Server::new("wheel-off");
+        s.session("one", "hello-from-one");
+        let mut h = scrolled_window(&s);
+        assert!(!h.state().mouse_on());
+        let track = track_of(&h);
+        h.hover_at(egui::pos2(track.left() - 100.0, track.center().y));
+        h.step();
+        h.event(wheel_event(3.0));
+        h.step();
+        let (in_mode, up) = scrolled(&s);
+        assert!(
+            in_mode && up > 0,
+            "up: in copy mode {in_mode}, {up} lines up"
+        );
+        // And back down, to the bottom, where copy mode ends by itself.
+        for _ in 0..2 {
+            h.event(wheel_event(-30.0));
+            h.step();
+        }
+        assert_eq!(scrolled(&s), (false, 0), "back at the bottom");
+    }
+
+    #[test]
+    fn the_wheel_over_the_bar_scrolls_too() {
+        let s = Server::new("bar-wheel");
+        s.session("one", "hello-from-one");
+        s.tmux(&["set", "-g", "mouse", "on"]);
+        let mut h = scrolled_window(&s);
+        let track = track_of(&h);
+        h.hover_at(track.center());
+        h.step();
+        h.event(wheel_event(3.0));
+        h.step();
+        // tmux handles the mouse event on its own time.
+        let start = Instant::now();
+        while scrolled(&s).1 == 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the wheel over the bar did not scroll"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     #[test]
