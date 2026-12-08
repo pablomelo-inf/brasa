@@ -862,7 +862,13 @@ impl Terminal {
             }
         } else if resp.drag_started_by(primary) {
             if let Some((point, side)) = press.or(now).map(at) {
-                self.select(point, side, SelectionType::Simple);
+                // Alt drags a rectangle of columns, as in other terminals.
+                let kind = if ui.input(|i| i.modifiers.alt) {
+                    SelectionType::Block
+                } else {
+                    SelectionType::Simple
+                };
+                self.select(point, side, kind);
             }
         } else if resp.dragged_by(primary) {
             if let Some((point, side)) = now.map(at) {
@@ -2523,6 +2529,56 @@ mod tests {
         h.event(button(false));
         h.step();
         assert!(asked(&h), "a middle click requests the clipboard");
+    }
+
+    #[test]
+    fn alt_drag_selects_a_block_of_columns() {
+        let s = Server::new("block");
+        s.session("one", "hello-from-one");
+        let t = Terminal::attach("one", &s.env, (80, 24), None).unwrap();
+        until("the screen", &t, |x| x.contains("hello-from-one"));
+        t.send(b"printf 'abcdef\\nghijkl\\n'\r".to_vec());
+        until("the two lines", &t, |x| x.contains("ghijkl"));
+        let text = t.text();
+        let row = text
+            .lines()
+            .position(|l| l.starts_with("abcdef"))
+            .expect("the line is on the screen") as u16
+            + 1;
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(640.0, 400.0))
+            .with_step_dt(0.02)
+            .build_ui_state(|ui, t: &mut Terminal| _ = t.show(ui, "Terminal"), t);
+        h.step();
+        let alt = Modifiers::ALT;
+        // The press in the left half of "b" and the release in the right half of "d" take both of them.
+        let half = egui::vec2(h.state().cell.x * 0.4, 0.0);
+        let (from, to) = (
+            cell_center(&h, 2, row) - half,
+            cell_center(&h, 4, row + 1) + half,
+        );
+        h.event(Event::ModifiersChanged(alt));
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: alt,
+        };
+        h.event(Event::PointerMoved(from));
+        h.step();
+        h.event(button(from, true));
+        h.step();
+        for pos in [cell_center(&h, 3, row), cell_center(&h, 3, row + 1), to] {
+            h.event(Event::PointerMoved(pos));
+            h.step();
+        }
+        h.event(button(to, false));
+        h.step();
+        assert_eq!(
+            h.state().selection_text().as_deref(),
+            Some("bcd\nhij"),
+            "columns 2 to 4 of both lines, not the lines in between"
+        );
     }
 
     #[test]
