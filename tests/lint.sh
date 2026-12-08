@@ -11,6 +11,18 @@ echo "== shellcheck =="
 docker run --rm -v "$REPO:/repo:ro" -w /repo "$SHELLCHECK" bin/tm completions/tm.bash tests/*.sh ui/*.sh packaging/*.sh .githooks/pre-push
 echo "No issues."
 
+# A throwaway tmux is only ever killed through its own socket (-S or -L): TMUX_TMPDIR alone is not enough,
+# an inherited $TMUX wins over it and a bare kill-server then ends the real server (and all its sessions).
+echo "== tmux kill-server =="
+bare=$(grep -nE 'kill-server' "$REPO"/tests/*.sh "$REPO"/ui/*.sh "$REPO"/packaging/*.sh \
+  | grep -v '/tests/lint.sh:' | grep -vE '^[^:]*:[0-9]+:[[:space:]]*#' | grep -vE 'tmux[^|;&]* -[SL] ' || true)
+if [ -n "$bare" ]; then
+  echo "kill-server without -S or -L (it could reach the real tmux server):" >&2
+  echo "$bare" >&2
+  exit 1
+fi
+echo "No issues."
+
 echo "== markdownlint =="
 docker run --rm -v "$REPO:/workdir:ro" "$MARKDOWNLINT" "*.md"
 
