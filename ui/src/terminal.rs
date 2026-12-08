@@ -43,6 +43,11 @@ pub struct Terminal {
     size: (u16, u16),
     /// A cell's size where it was last drawn (for the mouse).
     cell: egui::Vec2,
+    /// The button held down while the program has the mouse, and the cell the pointer was last reported in.
+    held: Option<u8>,
+    last_cell: Option<(u32, u32)>,
+    /// A Shift press started a selection of the window's own, which goes on until the button is released.
+    local: bool,
     /// Where the screen is in tmux's history (the scroll bar), and when tmux was last asked.
     history: Option<History>,
     history_at: Instant,
@@ -215,6 +220,9 @@ impl Terminal {
             pid,
             size,
             cell: egui::vec2(8.0, 16.0),
+            held: None,
+            last_cell: None,
+            local: false,
             history: None,
             history_at: Instant::now() - HISTORY_EVERY,
             grab: 0.0,
@@ -334,6 +342,11 @@ impl Terminal {
         }
     }
 
+    /// The part of the terminal's rectangle RECT where the text is: without the scroll bar's strip.
+    fn text_area(rect: egui::Rect) -> egui::Rect {
+        egui::Rect::from_min_max(rect.min, egui::pos2(rect.right() - BAR, rect.bottom()))
+    }
+
     /// The scroll bar's track inside the terminal's rectangle RECT: its right edge.
     pub fn track(rect: egui::Rect) -> egui::Rect {
         egui::Rect::from_min_max(
@@ -374,7 +387,9 @@ impl Terminal {
             .unwrap()
             .get_or_insert_with(|| ui.ctx().clone());
         self.resize(fit(egui::vec2(rect.width() - BAR, rect.height()), cell));
-        self.mouse(ui, &resp, rect.min);
+        if !self.report_mouse(ui, &resp, rect) {
+            self.mouse(ui, &resp, rect.min);
+        }
         let focused = resp.has_focus();
         if focused {
             // Tab, arrows and Escape belong to the program in the terminal, not to egui's focus moves.
@@ -462,6 +477,79 @@ impl Terminal {
                 .send_viewport_cmd(egui::ViewportCommand::RequestPaste),
             None => {}
         }
+    }
+
+    /// When the program in the terminal asked for the mouse (tmux with `mouse on`, vim, htop, less...) the
+    /// presses, releases and drags go to it as xterm reports them, and the window does not select. Shift
+    /// keeps the window's own selection, as in every terminal. Returns whether the program has the mouse.
+    fn report_mouse(&mut self, ui: &egui::Ui, resp: &egui::Response, rect: egui::Rect) -> bool {
+        let mode = *self.term.lock().mode();
+        if !self.mouse_on() {
+            self.held = None;
+            self.local = false;
+            return false;
+        }
+        let text = Self::text_area(rect);
+        let drag = mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION);
+        let motion = mode.contains(TermMode::MOUSE_MOTION);
+        let mut local = self.local;
+        for event in ui.input(|i| i.events.clone()) {
+            match event {
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed: true,
+                    modifiers,
+                } if resp.contains_pointer() && text.contains(pos) => {
+                    if modifiers.shift {
+                        local = true;
+                        self.local = true;
+                        continue;
+                    }
+                    resp.request_focus();
+                    let code = button_code(button);
+                    let cell = cell_at(pos, rect.min, self.cell, self.size);
+                    self.held = Some(code);
+                    self.last_cell = Some(cell);
+                    self.send(report(code, modifiers, false, cell));
+                }
+                egui::Event::PointerButton {
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    ..
+                } if self.local => {
+                    // The end of the selection the window itself made.
+                    self.local = false;
+                }
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed: false,
+                    modifiers,
+                } if self.held == Some(button_code(button)) => {
+                    let cell = cell_at(pos, rect.min, self.cell, self.size);
+                    self.held = None;
+                    self.send(report(button_code(button), modifiers, true, cell));
+                }
+                egui::Event::PointerMoved(pos) if drag => {
+                    let cell = cell_at(pos, rect.min, self.cell, self.size);
+                    if self.last_cell == Some(cell) {
+                        continue;
+                    }
+                    // A drag reports the held button; plain motion only when the program asked for all of it.
+                    let code = match self.held {
+                        Some(code) => code,
+                        None if motion && text.contains(pos) => 3,
+                        None => continue,
+                    };
+                    self.last_cell = Some(cell);
+                    self.send(report(code + 32, ui.input(|i| i.modifiers), false, cell));
+                }
+                _ => {}
+            }
+        }
+        // A press with Shift is the window's own selection, even with the program having the mouse.
+        !local
     }
 
     /// A click takes the keyboard; a drag selects, a double click selects a word.
@@ -855,6 +943,31 @@ fn key_bytes(key: Key, m: Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
     } else {
         bytes
     })
+}
+
+/// The xterm code of a mouse button: left 0, middle 1, right 2 (other buttons count as the left one).
+fn button_code(button: egui::PointerButton) -> u8 {
+    match button {
+        egui::PointerButton::Middle => 1,
+        egui::PointerButton::Secondary => 2,
+        _ => 0,
+    }
+}
+
+/// The 1-based cell (column, row) under POS in a terminal drawn from ORIGIN, the nearest one if POS is outside.
+fn cell_at(pos: egui::Pos2, origin: egui::Pos2, cell: egui::Vec2, size: (u16, u16)) -> (u32, u32) {
+    let at = pos - origin;
+    let col = ((at.x / cell.x).max(0.0) as u32 + 1).min(size.0 as u32);
+    let row = ((at.y / cell.y).max(0.0) as u32 + 1).min(size.1 as u32);
+    (col, row)
+}
+
+/// The SGR mouse report of xterm: `CSI < code ; col ; row M` for a press or motion, `m` for a release; the
+/// code is the button (plus 32 for motion) plus 4 for Shift, 8 for Alt and 16 for Ctrl.
+fn report(code: u8, m: Modifiers, release: bool, (col, row): (u32, u32)) -> Vec<u8> {
+    let code = code + 4 * m.shift as u8 + 8 * m.alt as u8 + 16 * m.ctrl as u8;
+    let end = if release { 'm' } else { 'M' };
+    format!("\x1b[<{code};{col};{row}{end}").into_bytes()
 }
 
 /// The lowercase ASCII letter of KEY, if it is one.
@@ -1742,6 +1855,184 @@ mod tests {
         );
         // Without Ctrl these keys arrive as text.
         assert_eq!(sent(key(Key::Minus, Modifiers::NONE)), None);
+    }
+
+    #[test]
+    fn mouse_reports_follow_xterm_sgr() {
+        let none = Modifiers::NONE;
+        // Button, column, row (1-based), press or release.
+        assert_eq!(report(0, none, false, (5, 3)), b"\x1b[<0;5;3M");
+        assert_eq!(report(0, none, true, (5, 3)), b"\x1b[<0;5;3m");
+        assert_eq!(report(1, none, false, (1, 1)), b"\x1b[<1;1;1M");
+        assert_eq!(report(2, none, false, (80, 24)), b"\x1b[<2;80;24M");
+        // Shift adds 4, Alt 8, Ctrl 16; motion adds 32.
+        assert_eq!(report(0, Modifiers::CTRL, false, (2, 2)), b"\x1b[<16;2;2M");
+        let sa = Modifiers {
+            shift: true,
+            alt: true,
+            ..none
+        };
+        assert_eq!(report(0, sa, false, (2, 2)), b"\x1b[<12;2;2M");
+        assert_eq!(report(32, none, false, (2, 2)), b"\x1b[<32;2;2M");
+        assert_eq!(report(35, none, false, (2, 2)), b"\x1b[<35;2;2M");
+    }
+
+    #[test]
+    fn a_pointer_position_is_a_cell_inside_the_text() {
+        let origin = egui::pos2(10.0, 20.0);
+        let cell = egui::vec2(8.0, 16.0);
+        assert_eq!(
+            cell_at(egui::pos2(10.0, 20.0), origin, cell, (80, 24)),
+            (1, 1)
+        );
+        assert_eq!(
+            cell_at(egui::pos2(26.5, 52.5), origin, cell, (80, 24)),
+            (3, 3)
+        );
+        // Outside, as when a drag leaves the window: the nearest cell.
+        assert_eq!(
+            cell_at(egui::pos2(0.0, 0.0), origin, cell, (80, 24)),
+            (1, 1)
+        );
+        assert_eq!(
+            cell_at(egui::pos2(9999.0, 9999.0), origin, cell, (80, 24)),
+            (80, 24)
+        );
+    }
+
+    /// A session whose program asked for the mouse (press, release and drag, SGR) and echoes what it gets.
+    fn mouse_window(s: &Server) -> egui_kittest::Harness<'static, Terminal> {
+        use egui_kittest::Harness;
+        s.tmux(&["set", "-g", "mouse", "on"]);
+        let t = Terminal::attach("one", &s.env, (80, 24), None).unwrap();
+        until("the session's screen", &t, |x| x.contains("hello-from-one"));
+        t.send(b"printf '\\033[?1002h\\033[?1006h'; cat -v\r".to_vec());
+        let start = Instant::now();
+        while !t.mouse_on() {
+            assert!(start.elapsed() < Duration::from_secs(10), "no mouse mode");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(640.0, 400.0))
+            .build_ui_state(|ui, t: &mut Terminal| _ = t.show(ui, "Terminal"), t);
+        h.step();
+        h.step();
+        h
+    }
+
+    fn cell_center(h: &egui_kittest::Harness<'static, Terminal>, col: u16, row: u16) -> egui::Pos2 {
+        use egui_kittest::kittest::Queryable;
+        let r = h.get_by_label("Terminal").rect();
+        let c = h.state().cell;
+        r.min + egui::vec2((col as f32 - 0.5) * c.x, (row as f32 - 0.5) * c.y)
+    }
+
+    #[test]
+    fn a_click_reaches_the_program_that_asked_for_the_mouse() {
+        let s = Server::new("mouse-click");
+        s.session("one", "hello-from-one");
+        let mut h = mouse_window(&s);
+        let at = cell_center(&h, 12, 7);
+        h.hover_at(at);
+        h.step();
+        h.drag_at(at);
+        h.step();
+        h.drop_at(at);
+        h.step();
+        until("the press and the release", h.state(), |x| {
+            x.contains("^[[<0;12;7M") && x.contains("^[[<0;12;7m")
+        });
+        // Nothing was selected in the window: the program has the mouse.
+        assert_eq!(h.state().selection_text(), None);
+    }
+
+    #[test]
+    fn a_drag_is_reported_as_motion_with_the_button_down() {
+        let s = Server::new("mouse-drag");
+        s.session("one", "hello-from-one");
+        let mut h = mouse_window(&s);
+        let from = cell_center(&h, 4, 5);
+        h.hover_at(from);
+        h.step();
+        h.drag_at(from);
+        h.step();
+        for col in [6, 8, 10] {
+            h.hover_at(cell_center(&h, col, 5));
+            h.step();
+        }
+        h.drop_at(cell_center(&h, 10, 5));
+        h.step();
+        until("the drag", h.state(), |x| {
+            x.contains("^[[<0;4;5M") && x.contains("^[[<32;10;5M") && x.contains("^[[<0;10;5m")
+        });
+    }
+
+    #[test]
+    fn a_click_on_the_scroll_bar_strip_does_not_reach_the_program() {
+        let s = Server::new("mouse-bar");
+        s.session("one", "hello-from-one");
+        let mut h = mouse_window(&s);
+        // The strip at the right edge, where the scroll bar sits.
+        let strip = {
+            use egui_kittest::kittest::Queryable;
+            Terminal::track(h.get_by_label("Terminal").rect()).center()
+        };
+        h.hover_at(strip);
+        h.step();
+        h.drag_at(strip);
+        h.step();
+        h.drop_at(strip);
+        h.step();
+        // Then a click in the text, so there is a report to wait for: the strip's would have come first.
+        let at = cell_center(&h, 5, 5);
+        h.hover_at(at);
+        h.step();
+        h.drag_at(at);
+        h.step();
+        h.drop_at(at);
+        h.step();
+        until("the click in the text", h.state(), |x| {
+            x.contains("^[[<0;5;5M")
+        });
+        assert!(
+            !h.state().text().matches("^[[<0;").skip(2).any(|_| true),
+            "only the click in the text was reported: {}",
+            h.state().text()
+        );
+    }
+
+    #[test]
+    fn shift_keeps_the_selection_in_the_window() {
+        let s = Server::new("mouse-shift");
+        s.session("one", "hello-from-one");
+        let mut h = mouse_window(&s);
+        let from = cell_center(&h, 1, 1);
+        let to = cell_center(&h, 6, 1);
+        let shift = Modifiers::SHIFT;
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: shift,
+        };
+        h.event(Event::PointerMoved(from));
+        h.step();
+        h.event(button(from, true));
+        h.step();
+        for col in [3, 5, 6] {
+            h.event(Event::PointerMoved(cell_center(&h, col, 1)));
+            h.step();
+        }
+        h.event(button(to, false));
+        h.step();
+        assert!(
+            h.state().selection_text().is_some(),
+            "Shift selects in the window"
+        );
+        assert!(
+            !h.state().text().contains("^[[<0;1;1M"),
+            "and nothing is sent"
+        );
     }
 
     #[test]
