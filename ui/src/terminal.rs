@@ -16,6 +16,7 @@ use alacritty_terminal::vte::ansi::{Color as AnsiColor, NamedColor, Rgb};
 use eframe::egui::{self, Color32, Key, Modifiers};
 use std::collections::HashMap;
 use std::io;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -395,6 +396,14 @@ impl Terminal {
             // Soon, not at once: tmux has to scroll first.
             self.history_at = Instant::now() - HISTORY_EVERY + HISTORY_AFTER_WHEEL;
         }
+        // A file dragged in from the file manager: on X11 the pointer may not be reported while it is
+        // carried, so an unknown position counts as "here"; a known one must be over the screen.
+        if ui
+            .input(|i| i.pointer.hover_pos())
+            .is_none_or(|p| rect.contains(p))
+        {
+            self.dropped(ui);
+        }
         if self.history_at.elapsed() >= HISTORY_EVERY {
             self.history = self.history();
             self.history_at = Instant::now();
@@ -407,30 +416,51 @@ impl Terminal {
 
     fn keyboard(&mut self, ui: &egui::Ui) {
         for event in ui.input(|i| i.events.clone()) {
-            let modes = {
-                let term = self.term.lock();
-                Modes {
-                    app_cursor: term.mode().contains(TermMode::APP_CURSOR),
-                    bracketed: term.mode().contains(TermMode::BRACKETED_PASTE),
-                    selection: term.selection.is_some(),
-                }
-            };
-            match input(&event, modes) {
-                Some(Input::Send(bytes)) => {
-                    self.clear_selection();
-                    self.send(bytes);
-                }
-                Some(Input::CopySelection) => {
-                    if let Some(text) = self.selection_text() {
-                        ui.ctx().copy_text(text);
-                    }
-                    self.clear_selection();
-                }
-                Some(Input::RequestPaste) => ui
-                    .ctx()
-                    .send_viewport_cmd(egui::ViewportCommand::RequestPaste),
-                None => {}
+            self.handle(ui, &event);
+        }
+    }
+
+    /// Files dropped on the screen: their paths are typed in, as every terminal does (a screenshot dragged
+    /// into Claude is attached by its path). Pasted as text, so it is marked as a paste when the program asks.
+    fn dropped(&mut self, ui: &egui::Ui) {
+        let paths: Vec<PathBuf> = ui.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
+        let text = dropped_text(&paths);
+        if !text.is_empty() {
+            self.handle(ui, &egui::Event::Paste(text));
+        }
+    }
+
+    /// One event for the program in the terminal: keys, pastes, the copy of a selection.
+    fn handle(&mut self, ui: &egui::Ui, event: &egui::Event) {
+        let modes = {
+            let term = self.term.lock();
+            Modes {
+                app_cursor: term.mode().contains(TermMode::APP_CURSOR),
+                bracketed: term.mode().contains(TermMode::BRACKETED_PASTE),
+                selection: term.selection.is_some(),
             }
+        };
+        match input(event, modes) {
+            Some(Input::Send(bytes)) => {
+                self.clear_selection();
+                self.send(bytes);
+            }
+            Some(Input::CopySelection) => {
+                if let Some(text) = self.selection_text() {
+                    ui.ctx().copy_text(text);
+                }
+                self.clear_selection();
+            }
+            Some(Input::RequestPaste) => ui
+                .ctx()
+                .send_viewport_cmd(egui::ViewportCommand::RequestPaste),
+            None => {}
         }
     }
 
@@ -902,6 +932,25 @@ pub fn point_at(
 }
 
 /// How many columns and rows of CELL fit in SIZE (at least 2 columns and 1 row).
+/// PATH as a shell reads it: bare when nothing in it needs care, else in single quotes (a quote in it
+/// as '\''), so no name can run anything or split in two.
+pub fn quote_path(path: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_-./+,:@%=".contains(c);
+    if !path.is_empty() && path.chars().all(plain) {
+        return path.to_string();
+    }
+    format!("'{}'", path.replace('\'', "'\\''"))
+}
+
+/// What dropping FILES types in: each path quoted and followed by a space, so the next thing typed or
+/// dropped does not stick to it.
+pub fn dropped_text(files: &[PathBuf]) -> String {
+    files
+        .iter()
+        .map(|f| format!("{} ", quote_path(&f.to_string_lossy())))
+        .collect()
+}
+
 pub fn fit(size: egui::Vec2, cell: egui::Vec2) -> (u16, u16) {
     let count = |space: f32, step: f32, least: u16| {
         let n = (space / step.max(1.0)).floor();
@@ -1141,6 +1190,69 @@ mod tests {
         assert!(state().starts_with("0 "), "{}", state());
         // Stopping with no search going on is not an error.
         t.search(&Search::Stop).unwrap();
+    }
+
+    /// A file the desktop dropped on the window.
+    #[derive(Debug)]
+    struct Dropped(PathBuf);
+
+    impl egui::DroppedFile for Dropped {
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            Err("not read here".into())
+        }
+    }
+
+    #[test]
+    fn a_dropped_path_is_quoted_as_a_terminal_does() {
+        assert_eq!(quote_path("/home/u/pic.png"), "/home/u/pic.png");
+        assert_eq!(
+            quote_path("/home/u/Screenshot from 2026-12-07 20-45-46.png"),
+            "'/home/u/Screenshot from 2026-12-07 20-45-46.png'"
+        );
+        assert_eq!(quote_path("/tmp/it's.png"), "'/tmp/it'\\''s.png'");
+        // Nothing in a name can run: the shell reads it all inside the quotes.
+        assert_eq!(quote_path("/tmp/a;rm -rf x"), "'/tmp/a;rm -rf x'");
+        assert_eq!(quote_path("/tmp/$(id).png"), "'/tmp/$(id).png'");
+        assert_eq!(quote_path("/tmp/`id`"), "'/tmp/`id`'");
+        assert_eq!(quote_path(""), "''");
+    }
+
+    #[test]
+    fn dropped_files_become_their_paths_with_a_space_after_each() {
+        let paths = [PathBuf::from("/a/b.png"), PathBuf::from("/c d/e.png")];
+        assert_eq!(dropped_text(&paths), "/a/b.png '/c d/e.png' ");
+        assert_eq!(dropped_text(&[]), "");
+    }
+
+    #[test]
+    fn a_file_dropped_on_the_screen_types_its_path() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable;
+        let s = Server::new("drop");
+        s.session("one", "hello-from-one");
+        let t = Terminal::attach("one", &s.env, (80, 24), None).unwrap();
+        until("the session's screen", &t, |x| {
+            x.starts_with("hello-from-one")
+        });
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(640.0, 400.0))
+            .build_ui_state(|ui, t: &mut Terminal| _ = t.show(ui, "Terminal"), t);
+        h.step();
+        let r = h.get_by_label("Terminal").rect();
+        h.hover_at(r.center());
+        h.step();
+        h.input_mut()
+            .dropped_files
+            .push(Arc::new(Dropped(PathBuf::from(
+                "/tmp/Screenshot from 2026.png",
+            ))));
+        h.step();
+        until("the path on the screen", h.state(), |x| {
+            x.contains("'/tmp/Screenshot from 2026.png'")
+        });
     }
 
     #[test]
