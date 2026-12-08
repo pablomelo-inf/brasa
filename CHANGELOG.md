@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- brasa: the terminal draws the text styles programs ask for: bold, italic, dim, strike-through and the underlines (single, double, curly, dotted and dashed), as `ls --color`, `git diff`, `man`, compiler errors and editors use them. The built-in font has no bold, so bold is drawn with a slightly thicker stroke.
+
 - brasa tells which sessions wait for you. A session that printed and then went quiet for 10 seconds, rang the bell, ended the program that was running in it, or shows a question at the end of its screen (`[Y/n]`, `(y/n)`, `[sudo] password`, "Do you want to...") gets an ember edge and a word saying why (quiet, bell, finished, asking), goes to the top of the list (the most urgent first, then the one waiting longest), and is counted in the header and in the window title, `(2) brasa`. It stops waiting when you select it (the one on screen in the focused window never waits), or when it prints again by itself. Sessions that were already quiet when the window opened are not flagged, only what shows activity while it is open. When the window is behind another one the desktop gets a notification (`notify-send`, or the desktop's D-Bus service through `gdbus`), once per wait, grouped when several come together; it is on by default and File → Notifications turns it off (kept in `~/.config/brasa/notifications`). The list does not move while the mouse is over it. `~/.config/brasa/attention` can set `quiet=SECONDS` and add `ask=TEXT` lines to the questions it looks for. The `.deb` recommends `libnotify-bin`. Nothing changes for those who only use the terminal.
 
 ## 3.1.1
