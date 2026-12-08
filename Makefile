@@ -2,7 +2,7 @@
 
 .DEFAULT_GOAL := help
 DIR := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
-.PHONY: help setup test docker-test audit lint ui ui-test ui-smoke ui-release ui-pin release-prep hooks
+.PHONY: help setup test docker-test audit lint ui ui-test ui-smoke ui-release ui-pin release-prep hooks site site-test
 
 help:
 	@echo "make setup        Install everything: tmux, config, the tm command, plugins, boot service"
@@ -18,6 +18,8 @@ help:
 	@echo "make deb-test      Install that .deb in clean Ubuntu 22.04 and 24.04 containers and use it"
 	@echo "make release-prep VERSION=x.y.z  Bump the versions and the changelog for a release (then PR, merge, tag)"
 	@echo "make ui-pin VERSION=x.y.z  Pin a published release's window (version + SHA256) in bin/tm"
+	@echo "make site         Build the landing page into _site/ (SITE_URL=https://... for another address)"
+	@echo "make site-test    Test the landing page build (languages, SEO, structured data, nothing personal)"
 	@echo "make hooks        Enable the git hooks of this repo (pre-push: no personal data or secrets in a push)"
 	@echo "Session commands: bin/tm help (after setup, just: tm help)"
 
@@ -35,6 +37,13 @@ audit:
 
 lint:
 	@"$(DIR)/tests/lint.sh"
+
+# The landing page (site/): three static pages built from one template and texts.json.
+site:
+	@python3 "$(DIR)/site/build.py" "$(DIR)/_site" && echo "Built: $(DIR)/_site"
+
+site-test:
+	@python3 "$(DIR)/site/test_site.py"
 
 # This repo is public: .githooks/pre-push stops a push that would publish this machine's paths, email,
 # session names or a secret. Once per clone.

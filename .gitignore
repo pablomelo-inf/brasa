@@ -1,6 +1,8 @@
 *.bak
 /ui/target/
 /dist/
+/_site/
+__pycache__/
 # Local roadmap and private notes: never published.
 /MELHORIAS.md
 # Written by the Tauri build on every compile (from ui/commands.txt).
