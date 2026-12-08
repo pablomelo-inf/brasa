@@ -96,6 +96,15 @@ impl EventListener for Listener {
                     ctx.copy_text(text);
                 }
             }
+            // A program asked for a color (OSC 4, 10, 11, 12: vim and bat choose light or dark from the
+            // background, and tmux asks for them to answer its panes): the window's own colors.
+            TermEvent::ColorRequest(index, format) => {
+                if let Some(rgb) = color_rgb(index)
+                    && let Some(tx) = self.0.to_pty.lock().unwrap().as_ref()
+                {
+                    let _ = tx.send(Msg::Input(format(rgb).into_bytes().into()));
+                }
+            }
             TermEvent::Bell => {
                 self.0.bell.store(true, Ordering::SeqCst);
                 if let Some(ctx) = self.0.repaint.lock().unwrap().as_ref() {
@@ -1081,9 +1090,14 @@ impl Terminal {
         focused: bool,
     ) {
         let p = ui.painter_at(rect);
-        p.rect_filled(rect, 0.0, SCREEN);
         let term = self.term.lock();
         let content = term.renderable_content();
+        // A program may have changed the colors (OSC 4, 10, 11); what it did not touch stays ours.
+        let screen =
+            themed(AnsiColor::Named(NamedColor::Background), content.colors).unwrap_or(SCREEN);
+        let text_color =
+            themed(AnsiColor::Named(NamedColor::Foreground), content.colors).unwrap_or(TEXT);
+        p.rect_filled(rect, 0.0, screen);
         let offset = content.display_offset as i32;
         let at = |line: i32, col: usize| {
             rect.min + egui::vec2(col as f32 * cell.x, (line + offset) as f32 * cell.y)
@@ -1095,9 +1109,12 @@ impl Terminal {
             {
                 continue;
             }
-            let (mut fg, mut bg) = (color(c.fg).unwrap_or(TEXT), color(c.bg));
+            let (mut fg, mut bg) = (
+                themed(c.fg, content.colors).unwrap_or(text_color),
+                themed(c.bg, content.colors),
+            );
             if c.flags.contains(Flags::INVERSE) {
-                (fg, bg) = (bg.unwrap_or(SCREEN), Some(fg));
+                (fg, bg) = (bg.unwrap_or(screen), Some(fg));
             }
             if content.selection.is_some_and(|s| s.contains(c.point)) {
                 (fg, bg) = (Color32::WHITE, Some(SELECTION));
@@ -1424,6 +1441,36 @@ pub fn palette(i: u8) -> Color32 {
             let g = 8 + 10 * (i - 232);
             Color32::from_rgb(g, g, g)
         }
+    }
+}
+
+/// The color the window shows for INDEX, as a terminal reports it: 0 to 255 the palette, then the
+/// foreground, background and cursor (the numbers alacritty gives its named colors).
+fn color_rgb(index: usize) -> Option<Rgb> {
+    let c = match index {
+        0..=255 => palette(index as u8),
+        i if i == NamedColor::Foreground as usize => TEXT,
+        i if i == NamedColor::Background as usize => SCREEN,
+        i if i == NamedColor::Cursor as usize => CURSOR,
+        _ => return None,
+    };
+    Some(Rgb {
+        r: c.r(),
+        g: c.g(),
+        b: c.b(),
+    })
+}
+
+/// Like [`color`], but a color the program changed (OSC 4, 10, 11: COLORS holds the changes) wins.
+fn themed(c: AnsiColor, colors: &alacritty_terminal::term::color::Colors) -> Option<Color32> {
+    let changed = match c {
+        AnsiColor::Spec(_) => None,
+        AnsiColor::Indexed(i) => colors[i as usize],
+        AnsiColor::Named(n) => colors[n],
+    };
+    match changed {
+        Some(Rgb { r, g, b }) => Some(Color32::from_rgb(r, g, b)),
+        None => color(c),
     }
 }
 
@@ -1838,6 +1885,37 @@ mod tests {
         assert!(state().starts_with("0 "), "{}", state());
         // Stopping with no search going on is not an error.
         t.search(&Search::Stop).unwrap();
+    }
+
+    #[test]
+    fn a_search_match_is_marked_on_the_window_screen() {
+        let s = Server::new("search-mark");
+        s.session("one", "hello-from-one");
+        let t = Terminal::attach("one", &s.env, (80, 24), None).unwrap();
+        until("the session's screen", &t, |x| x.contains("hello-from-one"));
+        // The background of the first cells of the first line, as the window received them.
+        let backgrounds = |t: &Terminal| -> Vec<alacritty_terminal::vte::ansi::Color> {
+            let term = t.term.lock();
+            (0..5)
+                .map(|c| term.grid()[Point::new(Line(0), Column(c))].bg)
+                .collect()
+        };
+        let before = backgrounds(&t);
+        t.search(&Search::Find("hello".into())).unwrap();
+        let start = Instant::now();
+        while backgrounds(&t) == before {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "no mark on the match: {:?}",
+                backgrounds(&t)
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let after = backgrounds(&t);
+        assert!(
+            after.iter().all(|c| *c == after[0]) && after[0] != before[0],
+            "the five letters of the match share a new background: {after:?}"
+        );
     }
 
     /// A file the desktop dropped on the window.
@@ -2852,6 +2930,100 @@ mod tests {
         h.state().send(b"\r".to_vec());
         // cat -v shows the two UTF-8 bytes of é as text (this tmux has no UTF-8 locale to show it).
         until("the committed text", h.state(), |x| x.contains("M-CM-)"));
+    }
+
+    #[test]
+    fn a_color_report_gives_the_windows_own_colors() {
+        let rgb = |i| color_rgb(i).map(|c| (c.r, c.g, c.b));
+        assert_eq!(
+            rgb(NamedColor::Background as usize),
+            Some((0x12, 0x13, 0x17))
+        );
+        assert_eq!(
+            rgb(NamedColor::Foreground as usize),
+            Some((0xd6, 0xd7, 0xdc))
+        );
+        assert_eq!(rgb(NamedColor::Cursor as usize), Some((0xfa, 0xb0, 0x05)));
+        assert_eq!(rgb(1), Some((0xe5, 0x53, 0x4b)), "palette red");
+        assert_eq!(rgb(1000), None, "not a color it knows");
+    }
+
+    /// Collects what a terminal asks the window for.
+    #[derive(Clone, Default)]
+    struct Asked(Arc<Mutex<Vec<(usize, String)>>>);
+
+    impl EventListener for Asked {
+        fn send_event(&self, event: TermEvent) {
+            if let TermEvent::ColorRequest(index, format) = event {
+                // The answer the window would write back, for its own color of that index.
+                if let Some(rgb) = color_rgb(index) {
+                    self.0.lock().unwrap().push((index, format(rgb)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_program_that_asks_for_the_background_is_answered_with_the_windows() {
+        use alacritty_terminal::vte::ansi::Processor;
+        let asked = Asked::default();
+        let mut term = Term::new(Config::default(), &Size(40, 5), asked.clone());
+        let mut parser: Processor = Processor::new();
+        // OSC 11 ; ? (background), OSC 10 ; ? (foreground) and OSC 4 ; 1 ; ? (palette red).
+        parser.advance(&mut term, b"\x1b]11;?\x1b\\\x1b]10;?\x1b\\\x1b]4;1;?\x1b\\");
+        let got = asked.0.lock().unwrap().clone();
+        let answers: Vec<&str> = got.iter().map(|(_, a)| a.as_str()).collect();
+        assert_eq!(
+            answers,
+            [
+                "\x1b]11;rgb:1212/1313/1717\x1b\\",
+                "\x1b]10;rgb:d6d6/d7d7/dcdc\x1b\\",
+                "\x1b]4;1;rgb:e5e5/5353/4b4b\x1b\\"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_color_the_program_changed_wins_and_the_rest_stays() {
+        use alacritty_terminal::vte::ansi::Processor;
+        let mut term = Term::new(
+            Config::default(),
+            &Size(40, 5),
+            Listener(Arc::new(Shared::default())),
+        );
+        let mut parser: Processor = Processor::new();
+        // OSC 4 sets palette red; OSC 11 sets the background.
+        parser.advance(
+            &mut term,
+            b"\x1b]4;1;rgb:10/20/30\x1b\\\x1b]11;rgb:ff/00/00\x1b\\",
+        );
+        let colors = term.renderable_content().colors;
+        let red = themed(AnsiColor::Indexed(1), colors);
+        assert_eq!(red, Some(Color32::from_rgb(0x10, 0x20, 0x30)));
+        assert_eq!(
+            themed(AnsiColor::Named(NamedColor::Red), colors),
+            red,
+            "by name too"
+        );
+        assert_eq!(
+            themed(AnsiColor::Named(NamedColor::Background), colors),
+            Some(Color32::from_rgb(0xff, 0, 0))
+        );
+        assert_eq!(
+            themed(AnsiColor::Indexed(2), colors),
+            Some(palette(2)),
+            "untouched"
+        );
+        assert_eq!(
+            themed(AnsiColor::Named(NamedColor::Foreground), colors),
+            None,
+            "ours"
+        );
+        let own = Rgb { r: 1, g: 2, b: 3 };
+        assert_eq!(
+            themed(AnsiColor::Spec(own), colors),
+            Some(Color32::from_rgb(1, 2, 3))
+        );
     }
 
     #[test]
