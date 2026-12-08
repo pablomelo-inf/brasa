@@ -57,6 +57,12 @@ pub struct Terminal {
     history_at: Instant,
     /// Where in the thumb it was grabbed, as a fraction of the track: it stays under the pointer.
     grab: f32,
+    /// Whether the program was last told the window has focus (for its focus reports).
+    told_focus: Option<bool>,
+    /// When the bell last rang, while its flash is still on screen.
+    bell_at: Option<Instant>,
+    /// What an input method is composing, shown at the cursor until it is committed.
+    preedit: String,
 }
 
 /// What the PTY's thread tells the window.
@@ -65,6 +71,8 @@ struct Shared {
     to_pty: Mutex<Option<EventLoopSender>>,
     repaint: Mutex<Option<egui::Context>>,
     exited: AtomicBool,
+    /// The program rang the bell since the window last looked.
+    bell: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -86,6 +94,12 @@ impl EventListener for Listener {
             TermEvent::ClipboardStore(_, text) => {
                 if let Some(ctx) = self.0.repaint.lock().unwrap().as_ref() {
                     ctx.copy_text(text);
+                }
+            }
+            TermEvent::Bell => {
+                self.0.bell.store(true, Ordering::SeqCst);
+                if let Some(ctx) = self.0.repaint.lock().unwrap().as_ref() {
+                    ctx.request_repaint();
                 }
             }
             TermEvent::Wakeup => {
@@ -519,6 +533,9 @@ impl Terminal {
             history: None,
             history_at: Instant::now() - HISTORY_EVERY,
             grab: 0.0,
+            told_focus: None,
+            bell_at: None,
+            preedit: String::new(),
         })
     }
 
@@ -721,9 +738,35 @@ impl Terminal {
             self.history_at = Instant::now();
         }
         ui.ctx().request_repaint_after(HISTORY_EVERY);
+        // The window counts as focused only while the system has it too (a click elsewhere on the desktop).
+        let focused = focused && ui.input(|i| i.focused);
+        self.report_focus(focused);
+        if self.shared.bell.swap(false, Ordering::SeqCst) {
+            self.bell_at = Some(Instant::now());
+        }
         self.paint(ui, rect, cell, &font, focused);
+        if let Some(rang) = self.bell_at {
+            match bell_flash(rang.elapsed()) {
+                0 => self.bell_at = None,
+                alpha => {
+                    ui.painter_at(rect)
+                        .rect_filled(rect, 0.0, Color32::from_white_alpha(alpha));
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
         self.scrollbar(ui, rect, resp.id);
         resp
+    }
+
+    /// Tells the program the window gained or lost focus (CSI I / CSI O) when it asked for it (vim, tmux
+    /// with focus-events): once at each change, and the first time only if focus is already there.
+    fn report_focus(&mut self, focused: bool) {
+        let on = self.term.lock().mode().contains(TermMode::FOCUS_IN_OUT);
+        if let Some(bytes) = focus_report(self.told_focus, focused, on) {
+            self.send(bytes.to_vec());
+        }
+        self.told_focus = Some(focused);
     }
 
     fn keyboard(&mut self, ui: &egui::Ui) {
@@ -758,6 +801,13 @@ impl Terminal {
                 selection: term.selection.is_some(),
             }
         };
+        if let egui::Event::Ime(ime) = event {
+            match ime {
+                egui::ImeEvent::Preedit { text, .. } => self.preedit.clone_from(text),
+                egui::ImeEvent::Commit(_) => self.preedit.clear(),
+                _ => {}
+            }
+        }
         match input(event, modes) {
             Some(Input::Send(bytes)) => {
                 self.clear_selection();
@@ -1092,7 +1142,8 @@ impl Terminal {
         let cursor = content.cursor;
         if cursor.shape != CursorShape::Hidden {
             let r = egui::Rect::from_min_size(at(cursor.point.line.0, cursor.point.column.0), cell);
-            if focused {
+            let (r, filled) = cursor_look(cursor.shape, r, focused);
+            if filled {
                 p.rect_filled(r, 0.0, CURSOR.gamma_multiply(0.7));
             } else {
                 p.rect_stroke(
@@ -1101,6 +1152,28 @@ impl Terminal {
                     egui::Stroke::new(1.0, CURSOR),
                     egui::StrokeKind::Inside,
                 );
+            }
+            if focused {
+                // Where the input method puts its candidate window.
+                ui.output_mut(|o| {
+                    o.ime = Some(egui::output::IMEOutput {
+                        purpose: egui::IMEPurpose::Terminal,
+                        rect,
+                        cursor_rect: egui::Rect::from_min_size(r.min, egui::vec2(2.0, cell.y)),
+                        should_interrupt_composition: false,
+                    });
+                });
+                if !self.preedit.is_empty() {
+                    let galley =
+                        p.layout_no_wrap(self.preedit.clone(), font.clone(), Color32::WHITE);
+                    let area = egui::Rect::from_min_size(r.min, galley.size());
+                    p.rect_filled(area, 0.0, SCREEN);
+                    p.galley(r.min, galley, Color32::WHITE);
+                    p.line_segment(
+                        [area.left_bottom(), area.right_bottom()],
+                        egui::Stroke::new(1.0, CURSOR),
+                    );
+                }
             }
         }
     }
@@ -1180,6 +1253,9 @@ pub fn input(event: &egui::Event, modes: Modes) -> Option<Input> {
 fn send(event: &egui::Event, app_cursor: bool, bracketed: bool) -> Option<Vec<u8>> {
     match event {
         egui::Event::Text(text) => Some(text.as_bytes().to_vec()),
+        egui::Event::Ime(egui::ImeEvent::Commit(text)) if !text.is_empty() => {
+            Some(text.as_bytes().to_vec())
+        }
         egui::Event::Copy => Some(vec![0x03]),
         egui::Event::Cut => Some(vec![0x18]),
         egui::Event::Paste(text) => Some(paste(text, bracketed)),
@@ -1543,6 +1619,39 @@ fn zoom_size(ui: &egui::Ui, focused: bool, over: bool) -> f32 {
     }
     ui.ctx().data_mut(|d| d.insert_temp(id, size));
     size
+}
+
+/// How long the bell's flash stays on the screen.
+const BELL_FLASH: Duration = Duration::from_millis(250);
+
+/// The white laid over the screen ELAPSED after the bell rang: faint, fading out; 0 once it is over.
+fn bell_flash(elapsed: Duration) -> u8 {
+    if elapsed >= BELL_FLASH {
+        return 0;
+    }
+    let left = 1.0 - elapsed.as_secs_f32() / BELL_FLASH.as_secs_f32();
+    (60.0 * left).ceil() as u8
+}
+
+/// What to tell the program when focus is NOW and it was WAS before (none: never told): CSI I when it
+/// is gained, CSI O when lost; nothing when the program did not ask (ON), when nothing changed, or at the
+/// start while the window is not focused (the program assumes it is not).
+fn focus_report(was: Option<bool>, now: bool, on: bool) -> Option<&'static [u8]> {
+    if !on || was.unwrap_or(false) == now {
+        return None;
+    }
+    Some(if now { b"\x1b[I" } else { b"\x1b[O" })
+}
+
+/// The cursor's rectangle in the cell R and whether it is filled: a block (solid while focused, an outline
+/// otherwise), a bar at the left or a line at the bottom (both solid), or the outline a program asks for.
+fn cursor_look(shape: CursorShape, r: egui::Rect, focused: bool) -> (egui::Rect, bool) {
+    match shape {
+        CursorShape::Beam => (r.with_max_x(r.min.x + 2.0_f32.min(r.width())), true),
+        CursorShape::Underline => (r.with_min_y(r.max.y - 2.0_f32.min(r.height())), true),
+        CursorShape::HollowBlock => (r, false),
+        _ => (r, focused),
+    }
 }
 
 #[cfg(test)]
@@ -2615,6 +2724,134 @@ mod tests {
             Some("bcd\nhij"),
             "columns 2 to 4 of both lines, not the lines in between"
         );
+    }
+
+    #[test]
+    fn focus_is_reported_only_when_asked_and_when_it_changes() {
+        assert_eq!(focus_report(None, true, true), Some(&b"\x1b[I"[..]));
+        assert_eq!(focus_report(Some(false), true, true), Some(&b"\x1b[I"[..]));
+        assert_eq!(focus_report(Some(true), false, true), Some(&b"\x1b[O"[..]));
+        assert_eq!(focus_report(Some(true), true, true), None, "no change");
+        assert_eq!(
+            focus_report(None, false, true),
+            None,
+            "starts unfocused: nothing to say"
+        );
+        assert_eq!(
+            focus_report(Some(false), true, false),
+            None,
+            "the program did not ask"
+        );
+    }
+
+    #[test]
+    fn the_cursor_shape_decides_its_look() {
+        let r = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(8.0, 16.0));
+        assert_eq!(cursor_look(CursorShape::Block, r, true), (r, true));
+        assert_eq!(cursor_look(CursorShape::Block, r, false), (r, false));
+        assert_eq!(cursor_look(CursorShape::HollowBlock, r, true), (r, false));
+        let (bar, filled) = cursor_look(CursorShape::Beam, r, false);
+        assert!(filled && bar.width() == 2.0 && bar.height() == 16.0 && bar.min == r.min);
+        let (line, filled) = cursor_look(CursorShape::Underline, r, false);
+        assert!(filled && line.height() == 2.0 && line.width() == 8.0 && line.max == r.max);
+    }
+
+    #[test]
+    fn a_program_that_asked_hears_the_window_gain_and_lose_focus() {
+        let s = Server::new("focus");
+        s.session("one", "hello-from-one");
+        s.tmux(&["set", "-g", "focus-events", "on"]);
+        let t = Terminal::attach("one", &s.env, (80, 24), None).unwrap();
+        until("the session's screen", &t, |x| x.contains("hello-from-one"));
+        t.send(b"printf '\\033[?1004h'; cat -v\r".to_vec());
+        let start = Instant::now();
+        while !t.term.lock().mode().contains(TermMode::FOCUS_IN_OUT) {
+            assert!(start.elapsed() < Duration::from_secs(10), "no focus mode");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(640.0, 400.0))
+            .build_ui_state(|ui, t: &mut Terminal| _ = t.show(ui, "Terminal"), t);
+        h.step();
+        let at = cell_center(&h, 5, 5);
+        h.hover_at(at);
+        h.step();
+        h.drag_at(at);
+        h.drop_at(at);
+        h.step();
+        until("focus gained", h.state(), |x| x.contains("^[[I"));
+        h.input_mut().focused = false;
+        h.step();
+        until("focus lost", h.state(), |x| x.contains("^[[O"));
+    }
+
+    #[test]
+    fn the_bell_flash_fades_and_ends() {
+        let at = |ms| bell_flash(Duration::from_millis(ms));
+        assert!(at(0) >= 59, "strongest at the start");
+        assert!(at(100) > at(200) && at(200) > 0);
+        assert_eq!(at(250), 0);
+        assert_eq!(at(5000), 0);
+    }
+
+    #[test]
+    fn the_bell_of_a_program_flashes_the_window() {
+        let s = Server::new("bell");
+        s.session("one", "hello-from-one");
+        let t = Terminal::attach("one", &s.env, (80, 24), None).unwrap();
+        until("the session's screen", &t, |x| x.contains("hello-from-one"));
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(640.0, 400.0))
+            .build_ui_state(|ui, t: &mut Terminal| _ = t.show(ui, "Terminal"), t);
+        h.step();
+        assert!(h.state().bell_at.is_none());
+        h.state().send(b"printf '\\a'\r".to_vec());
+        let start = Instant::now();
+        while h.state().bell_at.is_none() {
+            assert!(start.elapsed() < Duration::from_secs(10), "no bell");
+            std::thread::sleep(Duration::from_millis(50));
+            h.step();
+        }
+    }
+
+    #[test]
+    fn an_input_method_commit_is_typed_and_its_preedit_is_shown_until_then() {
+        assert_eq!(
+            sent(Event::Ime(egui::ImeEvent::Commit("漢字".into()))),
+            Some("漢字".as_bytes().to_vec())
+        );
+        assert_eq!(
+            sent(Event::Ime(egui::ImeEvent::Commit(String::new()))),
+            None
+        );
+        let s = Server::new("ime");
+        s.session("one", "hello-from-one");
+        let t = Terminal::attach("one", &s.env, (80, 24), None).unwrap();
+        until("the session's screen", &t, |x| x.contains("hello-from-one"));
+        t.send(b"cat -v\r".to_vec());
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(640.0, 400.0))
+            .build_ui_state(|ui, t: &mut Terminal| _ = t.show(ui, "Terminal"), t);
+        h.step();
+        let at = cell_center(&h, 5, 5);
+        h.hover_at(at);
+        h.step();
+        h.drag_at(at);
+        h.drop_at(at);
+        h.step();
+        h.event(Event::Ime(egui::ImeEvent::Preedit {
+            text: "ñu".into(),
+            active_range_chars: None,
+        }));
+        h.step();
+        assert_eq!(h.state().preedit, "ñu");
+        assert!(!h.state().text().contains("ñu"), "composing sends nothing");
+        h.event(Event::Ime(egui::ImeEvent::Commit("é".into())));
+        h.step();
+        assert_eq!(h.state().preedit, "");
+        h.state().send(b"\r".to_vec());
+        // cat -v shows the two UTF-8 bytes of é as text (this tmux has no UTF-8 locale to show it).
+        until("the committed text", h.state(), |x| x.contains("M-CM-)"));
     }
 
     #[test]
