@@ -596,41 +596,74 @@ fn paste(text: &str, bracketed: bool) -> Vec<u8> {
     }
 }
 
+/// How xterm writes the keys that carry a modifier: the final letter of `CSI 1 ; P X` (cursor keys, Home,
+/// End, F1 to F4) or the number of `CSI N ; P ~` (the editing keys and F5 to F12).
+enum Seq {
+    Letter(char),
+    Tilde(u8),
+}
+
+fn sequence(key: Key) -> Option<Seq> {
+    Some(match key {
+        Key::ArrowUp => Seq::Letter('A'),
+        Key::ArrowDown => Seq::Letter('B'),
+        Key::ArrowRight => Seq::Letter('C'),
+        Key::ArrowLeft => Seq::Letter('D'),
+        Key::Home => Seq::Letter('H'),
+        Key::End => Seq::Letter('F'),
+        Key::F1 => Seq::Letter('P'),
+        Key::F2 => Seq::Letter('Q'),
+        Key::F3 => Seq::Letter('R'),
+        Key::F4 => Seq::Letter('S'),
+        Key::Insert => Seq::Tilde(2),
+        Key::Delete => Seq::Tilde(3),
+        Key::PageUp => Seq::Tilde(5),
+        Key::PageDown => Seq::Tilde(6),
+        Key::F5 => Seq::Tilde(15),
+        Key::F6 => Seq::Tilde(17),
+        Key::F7 => Seq::Tilde(18),
+        Key::F8 => Seq::Tilde(19),
+        Key::F9 => Seq::Tilde(20),
+        Key::F10 => Seq::Tilde(21),
+        Key::F11 => Seq::Tilde(23),
+        Key::F12 => Seq::Tilde(24),
+        _ => return None,
+    })
+}
+
 fn key_bytes(key: Key, m: Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
-    let arrow = |c: char| {
-        let lead = if app_cursor { 'O' } else { '[' };
-        format!("\x1b{lead}{c}").into_bytes()
-    };
-    let seq = |s: &str| Some(s.as_bytes().to_vec());
+    if let Some(seq) = sequence(key) {
+        // The modifier parameter: 1 + shift + 2 alt + 4 ctrl. Alt is part of it, not an ESC in front.
+        let param = 1 + m.shift as u8 + 2 * m.alt as u8 + 4 * m.ctrl as u8;
+        let text = match (seq, param) {
+            (Seq::Letter(c), 1) if matches!(key, Key::F1 | Key::F2 | Key::F3 | Key::F4) => {
+                format!("\x1bO{c}")
+            }
+            (Seq::Letter(c), 1) if app_cursor && !matches!(key, Key::Home | Key::End) => {
+                format!("\x1bO{c}")
+            }
+            (Seq::Letter(c), 1) => format!("\x1b[{c}"),
+            (Seq::Letter(c), p) => format!("\x1b[1;{p}{c}"),
+            (Seq::Tilde(n), 1) => format!("\x1b[{n}~"),
+            (Seq::Tilde(n), p) => format!("\x1b[{n};{p}~"),
+        };
+        return Some(text.into_bytes());
+    }
     let bytes = match key {
         Key::Enter => vec![b'\r'],
+        Key::Backspace if m.ctrl => vec![0x08],
         Key::Backspace => vec![0x7f],
         Key::Tab if m.shift => b"\x1b[Z".to_vec(),
         Key::Tab => vec![b'\t'],
         Key::Escape => vec![0x1b],
-        Key::ArrowUp => arrow('A'),
-        Key::ArrowDown => arrow('B'),
-        Key::ArrowRight => arrow('C'),
-        Key::ArrowLeft => arrow('D'),
-        Key::Home => return seq("\x1b[H"),
-        Key::End => return seq("\x1b[F"),
-        Key::Insert => return seq("\x1b[2~"),
-        Key::Delete => return seq("\x1b[3~"),
-        Key::PageUp => return seq("\x1b[5~"),
-        Key::PageDown => return seq("\x1b[6~"),
-        Key::F1 => return seq("\x1bOP"),
-        Key::F2 => return seq("\x1bOQ"),
-        Key::F3 => return seq("\x1bOR"),
-        Key::F4 => return seq("\x1bOS"),
-        Key::F5 => return seq("\x1b[15~"),
-        Key::F6 => return seq("\x1b[17~"),
-        Key::F7 => return seq("\x1b[18~"),
-        Key::F8 => return seq("\x1b[19~"),
-        Key::F9 => return seq("\x1b[20~"),
-        Key::F10 => return seq("\x1b[21~"),
-        Key::F11 => return seq("\x1b[23~"),
-        Key::F12 => return seq("\x1b[24~"),
         Key::Space if m.ctrl => vec![0x00],
+        // Ctrl with a symbol, as on a terminal keyboard: Ctrl+[ is Escape, Ctrl+/ and Ctrl+- are 0x1f.
+        Key::Num2 if m.ctrl => vec![0x00],
+        Key::OpenBracket if m.ctrl => vec![0x1b],
+        Key::Backslash if m.ctrl => vec![0x1c],
+        Key::CloseBracket if m.ctrl => vec![0x1d],
+        Key::Num6 if m.ctrl => vec![0x1e],
+        Key::Minus | Key::Slash if m.ctrl => vec![0x1f],
         _ => {
             // Ctrl and Alt with a letter; a letter alone arrives as a Text event.
             let letter = letter(key)?;
@@ -1084,6 +1117,72 @@ mod tests {
             modifiers: Modifiers::NONE,
         };
         assert_eq!(sent(up), None);
+    }
+
+    #[test]
+    fn modified_cursor_and_editing_keys_carry_the_modifier_as_xterm_does() {
+        let m = |shift, alt, ctrl| Modifiers {
+            shift,
+            alt,
+            ctrl,
+            ..Modifiers::NONE
+        };
+        // The parameter is 1 + shift + 2 alt + 4 ctrl.
+        let cases = [
+            (Key::ArrowRight, m(false, false, true), "\x1b[1;5C"),
+            (Key::ArrowLeft, m(false, false, true), "\x1b[1;5D"),
+            (Key::ArrowLeft, m(false, true, false), "\x1b[1;3D"),
+            (Key::ArrowUp, m(true, false, false), "\x1b[1;2A"),
+            (Key::ArrowDown, m(true, true, true), "\x1b[1;8B"),
+            (Key::Home, m(false, false, true), "\x1b[1;5H"),
+            (Key::End, m(true, false, false), "\x1b[1;2F"),
+            (Key::Delete, m(false, false, true), "\x1b[3;5~"),
+            (Key::PageUp, m(false, true, false), "\x1b[5;3~"),
+            (Key::PageDown, m(true, false, false), "\x1b[6;2~"),
+            (Key::F1, m(false, false, true), "\x1b[1;5P"),
+            (Key::F4, m(true, false, false), "\x1b[1;2S"),
+            (Key::F5, m(false, false, true), "\x1b[15;5~"),
+            (Key::F12, m(true, false, false), "\x1b[24;2~"),
+        ];
+        for (k, mods, want) in cases {
+            assert_eq!(sent(key(k, mods)), Some(want.into()), "{k:?} {mods:?}");
+        }
+        // With the application cursor mode a modified arrow still uses the "[" form.
+        let up = key(Key::ArrowUp, m(false, false, true));
+        let app = Modes {
+            app_cursor: true,
+            bracketed: false,
+            selection: false,
+        };
+        assert_eq!(bytes(input(&up, app)), Some(b"\x1b[1;5A".to_vec()));
+    }
+
+    #[test]
+    fn ctrl_with_symbols_and_alt_with_backspace() {
+        let ctrl = Modifiers::CTRL;
+        let cases = [
+            (Key::OpenBracket, 0x1b),
+            (Key::Backslash, 0x1c),
+            (Key::CloseBracket, 0x1d),
+            (Key::Num6, 0x1e),
+            (Key::Minus, 0x1f),
+            (Key::Slash, 0x1f),
+            (Key::Num2, 0x00),
+            (Key::Backspace, 0x08),
+        ];
+        for (k, want) in cases {
+            assert_eq!(sent(key(k, ctrl)), Some(vec![want]), "ctrl {k:?}");
+        }
+        assert_eq!(
+            sent(key(Key::Backspace, Modifiers::ALT)),
+            Some(vec![0x1b, 0x7f])
+        );
+        assert_eq!(
+            sent(key(Key::Enter, Modifiers::ALT)),
+            Some(vec![0x1b, b'\r'])
+        );
+        // Without Ctrl these keys arrive as text.
+        assert_eq!(sent(key(Key::Minus, Modifiers::NONE)), None);
     }
 
     #[test]
