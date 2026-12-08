@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- brasa: the bell of a program (`printf '\a'`, a finished build) flashes the terminal's screen briefly (no sound), and an input method (IBus, Fcitx: Chinese, Japanese, Korean, dead keys) works in the terminal: what it is composing is shown at the cursor, its candidate window opens there, and the committed text is typed.
 - brasa: the terminal tells the program when the window gains or loses focus (`CSI I` / `CSI O`) if it asked for it (vim, tmux with `focus-events on`), and the window counts as unfocused while the desktop's focus is elsewhere; the cursor draws the shape the program asks for (block, bar, underline, outline).
 - brasa: Alt+drag in the terminal selects a block of columns (a rectangle) instead of whole lines.
 - brasa: three clicks in the terminal select the whole line (two still pick a word), and the middle button pastes the clipboard (the window has the clipboard, not X's primary selection).
