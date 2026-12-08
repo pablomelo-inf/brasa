@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- brasa: Alt+drag in the terminal selects a block of columns (a rectangle) instead of whole lines.
+- brasa: three clicks in the terminal select the whole line (two still pick a word), and the middle button pastes the clipboard (the window has the clipboard, not X's primary selection).
 - Landing page (`site/`): three static pages, Portuguese at the root, English in `en/` and Spanish in `es/`, built by `make site` from one template and `site/texts.json`, with the SEO a search engine reads (title, description, canonical, hreflang, Open Graph, `sitemap.xml`, `robots.txt`), structured data (`SoftwareApplication` and `FAQPage`) and an `llms.txt`. No scripts, no external fonts or images. `make site-test` (also in CI) checks all of it and that nothing personal ends up in the site. The `Site` workflow publishes it to GitHub Pages, only when the repository's owner runs it or merges a change to `site/`, and only what the build writes.
 
 - brasa: zoom in the terminal: Ctrl+`+` (or `=`), Ctrl+`-` and Ctrl+`0` (back to 13) while it has focus, and Ctrl+wheel over it, from 8 to 32 points; the size is shared by every session of the window and the shortcuts do not reach the program. The window fits the screen to the new cell size.
