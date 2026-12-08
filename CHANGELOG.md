@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 3.1.1
+
 - Two saves in the same second no longer leave `last` pointing to nothing. resurrect names a save by the second, compares a second save in that second with itself, finds it "unchanged" and deletes it, so the next boot restored nothing (and the window said "no save yet"). `tm save` now waits out the second of the previous save, and the boot service stops through `tm save` instead of calling resurrect directly (the unit changes: `tm update`, or `tm boot`, installs it). Covered by a test that saves back to back.
 - Tests no longer see the real `~/.tmux/plugins` when run inside a tmux (`TMUX_PLUGIN_MANAGER_PATH` leaked in), and the `~/.tmux.local.conf` test, which failed about 1 run in 300, has its own tmux socket.
 
