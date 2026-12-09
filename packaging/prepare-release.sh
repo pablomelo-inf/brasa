@@ -2,7 +2,7 @@
 # Prepares the commit of release vVERSION: TM_VERSION in bin/tm, the window's version in ui/Cargo.toml and
 # Cargo.lock, and the "## Unreleased" section of CHANGELOG.md renamed to "## VERSION" (a new empty
 # Unreleased opens above it). These are exactly the three things release.yml checks against the tag.
-# "make release-prep VERSION=x.y.z", then review (git diff), commit, open a PR; after its merge, tag vVERSION.
+# "make release-prep VERSION=x.y.z", then review (git diff), commit, open a PR; after its merge, "make release-tag".
 # The pinned window (UI_VERSION and hashes) is NOT touched: "make ui-pin" does it once the release exists.
 # RELEASE_ROOT points the script at another tree (the tests use it); by default it is this repository.
 set -euo pipefail

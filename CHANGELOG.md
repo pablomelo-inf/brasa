@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Release: `make release-tag VERSION=x.y.z` creates and pushes the tag, only from `main` equal to `origin/main`, with the versions in `bin/tm`, `ui/Cargo.toml` and the changelog at that version and no changes in tracked files, and when the tag exists nowhere yet. A tag made before the release PR was merged pointed at the old commit and had to be deleted and made again (it happened with v3.2.0 and v3.4.0).
+
 ## 3.4.0
 
 - brasa: the counts in the top bar ("12 in use", "8 free", "5 need attention") are buttons: a click lists only the sessions in that state, together with the text filter, and a second click on the same count lists them all again. When nothing waits any more the list goes back to all.
