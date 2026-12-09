@@ -1773,6 +1773,13 @@ mod tests {
         }
     }
 
+    /// Types `seq 1 200` and waits until the last number is a line of its own: the command line the shell
+    /// echoes already holds "200", so waiting for that text alone returns before anything was printed.
+    fn print_200_lines(t: &Terminal) {
+        t.send(b"seq 1 200\r".to_vec());
+        until("the output", t, |x| x.lines().any(|l| l.trim() == "200"));
+    }
+
     #[test]
     fn shows_the_session_and_takes_what_is_typed() {
         let s = Server::new("typing");
@@ -2078,8 +2085,7 @@ mod tests {
         s.session("one", "hello-from-one");
         let t = Terminal::attach("one", &s.env, (80, 24), None).unwrap();
         until("the session's screen", &t, |x| x.contains("hello-from-one"));
-        t.send(b"seq 1 200\r".to_vec());
-        until("the output", &t, |x| x.contains("200"));
+        print_200_lines(&t);
         t.scroll_to(50);
         assert_eq!(scrolled(&s), (true, 50));
         t.scroll_to(120);
@@ -2098,8 +2104,7 @@ mod tests {
         use egui_kittest::Harness;
         let t = Terminal::attach("one", &s.env, (80, 24), None).unwrap();
         until("the session's screen", &t, |x| x.contains("hello-from-one"));
-        t.send(b"seq 1 200\r".to_vec());
-        until("the output", &t, |x| x.contains("200"));
+        print_200_lines(&t);
         if s.tmux(&["show", "-gv", "mouse"]).trim() == "on" {
             let start = Instant::now();
             while !t.mouse_on() {
@@ -2294,8 +2299,7 @@ mod tests {
         until("the session's screen", &t, |x| x.contains("hello-from-one"));
         // A short screen has nothing above it.
         assert_eq!(t.history().unwrap().size, 0);
-        t.send(b"seq 1 200\r".to_vec());
-        until("the output", &t, |x| x.contains("200"));
+        print_200_lines(&t);
         let h = t.history().unwrap();
         assert!(h.size > 100, "history of {} lines", h.size);
         assert_eq!(h.position, 0, "on the live screen");
