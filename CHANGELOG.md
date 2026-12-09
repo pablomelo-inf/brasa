@@ -4,6 +4,8 @@
 
 ## 3.3.1
 
+- brasa tests: three tests waited for the text "200" after typing `seq 1 200`, which the shell already echoes with the command, so on a slow runner they went on before anything was printed (`the_history_comes_from_tmux` failed once on the v3.3.1 tag run, which stopped that release); they now wait for the line `200`.
+
 - README: the opening paragraph names the window, and the site's address is there in its three languages (a test keeps it in step with the address the site is built for).
 - Release: the check that installs brasa from the new APT repository before it is published kept no distribution sources, so the package's dependencies (tmux, libc6) could not be found, and it stopped on the sources file's conffile question; it now keeps the distribution's sources and answers that question, and the tests use packages that depend on tmux and cover a sources file identical to the package's (what the README has users create). 3.3.0 was published without the repository because of this.
 
