@@ -24,7 +24,7 @@ fi
 echo "No issues."
 
 echo "== markdownlint =="
-docker run --rm -v "$REPO:/workdir:ro" "$MARKDOWNLINT" "*.md"
+docker run --rm -v "$REPO:/workdir:ro" "$MARKDOWNLINT" "*.md" "docs/*.md"
 
 # zsh and fish completions: syntax check only when those shells are here (shellcheck does not read them).
 if command -v zsh >/dev/null; then echo "== zsh -n =="; zsh -n "$REPO/completions/_tm" && echo "No issues."; fi

@@ -1,61 +1,89 @@
 name: Release
 
-# A tag vX.Y.Z (equal to TM_VERSION in bin/tm and the version in ui/Cargo.toml) publishes a GitHub release
-# with the brasa window and the .deb for x86_64 and aarch64 and their SHA256SUMS. Then pin it in bin/tm, so
-# "tm ui-install" downloads exactly those files: make ui-pin VERSION=X.Y.Z, review, commit.
-# First the whole CI (tests, lint, audit with trivy) on the tagged commit: nothing is built or published unless it passes.
-# No third-party actions: only checkout (pinned) and the gh CLI that the runners ship.
+# The whole release in one run: Actions > Release > Run workflow, on main. The menu starts on auto (the changelog
+# decides: BREAKING major, an "### Added" section minor, else patch); patch, minor, major or an exact version can be
+# picked instead. The run
+#   1. checks that CI passed on main's commit and makes the release commit (versions and changelog) on a
+#      temporary branch, release/vX.Y.Z;
+#   2. builds the window and the .deb for x86_64 and aarch64 on native runners and tests them;
+#   3. the maintainer approves once (the "apt-release" environment holds the keys); then it builds and signs the
+#      APT repository, checks that apt installs brasa from it, publishes the release (this creates the tag
+#      vX.Y.Z), keeps the repository on the "apt" branch, puts the release commit on main and pins the window in
+#      bin/tm;
+#   4. publishes the site and the repository with the site workflow, which runs on main.
+# Nothing is published or changed on main before step 3 is approved, so a run that fails earlier is simply run again.
+# "dry run" stops after step 2. Only a GitHub App of this repository (its key is a secret of the "apt-release"
+# environment, which accepts only main) bypasses the ruleset of main, so no other workflow can push there.
+# No third-party actions: only GitHub's own (pinned) and the gh CLI that the runners ship.
 
 on:
-  push:
-    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "What changes in the version. auto reads Unreleased in CHANGELOG.md: BREAKING is a major, an Added section a minor, the rest a patch"
+        type: choice
+        options: [auto, patch, minor, major]
+        default: auto
+      version:
+        description: "An exact version x.y.z instead of the menu (leave empty to use it)"
+        type: string
+        required: false
+      dry_run:
+        description: "Build and test everything, publish nothing and change nothing on main"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release
   cancel-in-progress: false
 
 jobs:
-  ci:
-    name: CI on the tagged commit
-    # "./" is the documented form for a reusable workflow of this repo. zizmor suggests the newer "$/" form,
-    # but GitHub documents that one for actions only so far; switch once it is documented for workflows.
-    uses: ./.github/workflows/ci.yml # zizmor: ignore[self-repository]
-    permissions:
-      contents: read
-
-  draft:
-    name: Check versions, draft the release
-    needs: ci
+  prepare:
+    name: Check CI, make the release commit
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
-      contents: write # create the draft release
+      contents: write # the temporary branch release/vX.Y.Z
+      actions: read # whether CI passed on this commit
+    outputs:
+      version: ${{ steps.commit.outputs.version }}
+      sha: ${{ steps.commit.outputs.sha }}
+      base: ${{ github.sha }}
     steps:
+      - name: Only from main, and only a commit CI has passed on
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          [ "$GITHUB_REF" = refs/heads/main ] || { echo "::error::Run this workflow on main, not on $GITHUB_REF"; exit 1; }
+          passed=$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --status success --json conclusion --jq length)
+          [ "$passed" -ge 1 ] || { echo "::error::CI has not passed on $GITHUB_SHA yet: wait for it on main"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: The tag must match tm and the window
-        run: |
-          v=${GITHUB_REF_NAME#v}
-          tm=$(sed -n 's/^TM_VERSION=//p' bin/tm)
-          ui=$(sed -n 's/^version = "\(.*\)"$/\1/p' ui/Cargo.toml | head -1)
-          [ "$tm" = "$v" ] || { echo "::error::Tag $GITHUB_REF_NAME, but TM_VERSION=$tm in bin/tm"; exit 1; }
-          [ "$ui" = "$v" ] || { echo "::error::Tag $GITHUB_REF_NAME, but version $ui in ui/Cargo.toml"; exit 1; }
-          grep -qx "## $v" CHANGELOG.md || { echo "::error::No '## $v' section in CHANGELOG.md"; exit 1; }
-      - name: Draft release with this version's changelog
+      - id: commit
         env:
+          BUMP: ${{ inputs.bump }}
+          VERSION: ${{ inputs.version }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          awk -v h="## ${GITHUB_REF_NAME#v}" '$0 == h { f = 1; next } /^## / { f = 0 } f' CHANGELOG.md > notes.md
-          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md
+          packaging/prepare-release.sh "${VERSION:-$BUMP}"
+          v=$(sed -n 's/^TM_VERSION=//p' bin/tm)
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -qam "Release $v"
+          # A branch left by a run that failed is replaced.
+          packaging/ci-push.sh --force "HEAD:refs/heads/release/v$v"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          printf '### Releasing %s\n\n%s\n' "v$v" "$(awk -v h="## $v" '$0 == h { f = 1; next } /^## / { f = 0 } f' CHANGELOG.md)" >> "$GITHUB_STEP_SUMMARY"
 
   build:
     # Each CPU on its own runner: native builds, no cross-compiler to trust.
     name: Build brasa (${{ matrix.arch }})
-    needs: draft
+    needs: prepare
     strategy:
       fail-fast: true
       matrix:
@@ -66,11 +94,10 @@ jobs:
             arch: aarch64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
-    permissions:
-      contents: write # upload the binary to the draft release
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.prepare.outputs.sha }}
           persist-credentials: false
       - name: The window (Ubuntu 22.04 toolchain), same as "make ui-release"
         run: make --no-print-directory ui-release
@@ -80,95 +107,118 @@ jobs:
         run: make --no-print-directory ui-smoke BIN="dist/brasa-$ARCH-linux"
       - name: The .deb (plugins fetched at their pinned commits), installed and used in clean Ubuntu 22.04 and 24.04
         run: make --no-print-directory deb deb-test
-      - name: Upload to the draft release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ARCH: ${{ matrix.arch }}
-        run: gh release upload "$GITHUB_REF_NAME" "dist/brasa-$ARCH-linux" dist/brasa_*.deb
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.arch }}
+          path: |
+            dist/brasa-${{ matrix.arch }}-linux
+            dist/brasa_*.deb
+          if-no-files-found: error
+          retention-days: 3
 
   publish:
-    name: SHA256SUMS and publish
-    needs: build
+    name: Sign, publish the release, the APT repository and main
+    if: ${{ !inputs.dry_run }}
+    needs: [prepare, build]
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: write # upload SHA256SUMS and publish the release
-    steps:
-      - name: SHA256SUMS, then publish
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          mkdir dl && cd dl
-          gh release download "$GITHUB_REF_NAME" --pattern 'brasa*'
-          sha256sum brasa* > SHA256SUMS
-          cat SHA256SUMS
-          gh release upload "$GITHUB_REF_NAME" SHA256SUMS
-          gh release edit "$GITHUB_REF_NAME" --draft=false
-          # The pin in bin/tm is the one step left: it needs the hashes of this release, reviewed in a PR.
-          {
-            echo "### Published $GITHUB_REF_NAME"
-            echo
-            echo "One step left: pin it, so \`tm ui-install\` downloads exactly these files."
-            echo
-            echo '```sh'
-            echo "make ui-pin VERSION=${GITHUB_REF_NAME#v}   # then review git diff bin/tm and open a PR"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-  apt:
-    name: Sign and publish the APT repository
-    needs: publish
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    # The maintainer approves each run here, and only here is the signing subkey available (a secret of this
-    # environment, limited to v* tags). It holds only the signing subkey: the primary key that can certify
-    # or revoke stays offline.
+    timeout-minutes: 30
+    # The maintainer approves each run here, once, and only here are the two keys available (secrets of this
+    # environment, limited to main): the APT signing subkey (the primary key that can certify or revoke stays
+    # offline) and the release app's private key, the only one the ruleset of main lets in without a pull request.
     environment: apt-release
     permissions:
-      contents: write # the "apt" branch, where the repository is kept between releases
+      contents: write # the release and its tag, the apt branch
+      actions: write # start CI on main
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      SHA: ${{ needs.prepare.outputs.sha }}
+      BASE: ${{ needs.prepare.outputs.base }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.prepare.outputs.sha }}
           persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
       - name: The repository published before (the apt branch, if there is one), and the .deb files of this release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
         run: |
           mkdir new
+          cp dist/brasa_*.deb new/
           if git ls-remote --exit-code --heads "https://github.com/$GITHUB_REPOSITORY" apt >/dev/null 2>&1; then
             git clone -q --depth 1 --branch apt "https://github.com/$GITHUB_REPOSITORY" previous
           fi
-          gh release download "$GITHUB_REF_NAME" --pattern 'brasa_*.deb' --dir new
-          ls new
       - name: Build and sign it, and check it against the key shipped in the package
         env:
           APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
           APT_SIGNING_KEY_ID: ${{ vars.APT_SIGNING_KEY_ID }}
         run: packaging/apt-release.sh new previous repo
       - name: apt installs brasa from it, in clean Ubuntu 22.04 and 24.04
-        run: packaging/apt-verify.sh repo "${GITHUB_REF_NAME#v}"
-      - name: Keep it on the apt branch (one commit and no history, so the binaries do not pile up)
-        env:
-          GH_TOKEN: ${{ github.token }}
+        run: packaging/apt-verify.sh repo "$VERSION"
+      - name: The release, with SHA256SUMS (this creates the tag)
+        run: |
+          (cd dist && sha256sum brasa* > SHA256SUMS && cat SHA256SUMS)
+          awk -v h="## $VERSION" '$0 == h { f = 1; next } /^## / { f = 0 } f' CHANGELOG.md > notes.md
+          gh release create "v$VERSION" --target "$SHA" --title "v$VERSION" --notes-file notes.md dist/*
+      - name: The APT repository stays on the apt branch (one commit and no history, so the binaries do not pile up)
         run: |
           cd repo
           git init -q -b apt
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
-          git commit -q -m "APT repository for $GITHUB_REF_NAME"
-          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
-          echo "::add-mask::$auth"
-          git -c "http.extraheader=Authorization: basic $auth" push -q --force "https://github.com/$GITHUB_REPOSITORY" HEAD:refs/heads/apt
+          git commit -q -m "APT repository for v$VERSION"
+          ../packaging/ci-push.sh --force HEAD:refs/heads/apt
+      - name: The key that may write to main (the release app's token, for this repository and contents only)
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+      - name: The release commit goes on main, then the pin of the window, which needs the hashes just made
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          now=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY" refs/heads/main | cut -f1)
+          [ "$now" = "$BASE" ] \
+            || { echo "::error::main moved while the release ran: the release and the APT repository are published: merge release/v$VERSION into main by hand, then run the Site workflow"; exit 1; }
+          ui/pin.sh "$VERSION" dist/SHA256SUMS
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -qam "Pin brasa $VERSION in bin/tm"
+          packaging/ci-push.sh HEAD:refs/heads/main
+      - name: CI on main (what a workflow pushes does not start CI, and the next release wants it to have passed)
+        run: gh workflow run ci.yml --ref main
 
   site:
     name: Publish the site, with the APT repository
-    needs: apt
-    # The site workflow, called here so it runs as the person who pushed the tag. It builds the page from main.
+    needs: publish
+    # The site workflow, called here: this run is on main, so the page is built and deployed from main.
     uses: ./.github/workflows/pages.yml # zizmor: ignore[self-repository]
     permissions:
       contents: read
-      pages: write
-      id-token: write
+      pages: write # deploy to GitHub Pages
+      id-token: write # the deployment proves where it comes from
+
+  cleanup:
+    name: Remove the temporary release branch
+    # Also after a dry run or a failed one. Not when publishing the release worked but putting it on main did
+    # not: that branch is what is merged by hand.
+    if: ${{ always() && needs.prepare.result == 'success' && needs.publish.result != 'failure' }}
+    needs: [prepare, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write # delete the temporary branch
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: packaging/ci-push.sh --delete "refs/heads/release/v$VERSION"

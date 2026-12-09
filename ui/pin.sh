@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
 # Pins the brasa window of release vVERSION in bin/tm: UI_VERSION and each file's SHA256, read from the
-# release's SHA256SUMS. Run it once the release workflow has published the release, review, commit.
-# "make ui-pin VERSION=x.y.z". tm ui-install then downloads exactly those files, or refuses.
+# release's SHA256SUMS (downloaded, or the file given as the second argument: the release workflow gives it
+# the one it just made). tm ui-install then downloads exactly those files, or refuses.
+# "make ui-pin VERSION=x.y.z" pins a release already published, by hand. PIN_ROOT points at another tree (tests).
 set -euo pipefail
-REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+REPO=${PIN_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
 v=${1:-}
 [[ $v =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Usage: make ui-pin VERSION=x.y.z" >&2; exit 1; }
-base=$(sed -n 's/^UI_BASE=//p' "$REPO/bin/tm")
-sums=$(curl -fsSL --proto '=https' --proto-redir '=https' "$base/v$v/SHA256SUMS")
+if [ -n "${2:-}" ]; then
+  sums=$(cat "$2")
+else
+  base=$(sed -n 's/^UI_BASE=//p' "$REPO/bin/tm")
+  sums=$(curl -fsSL --proto '=https' --proto-redir '=https' "$base/v$v/SHA256SUMS")
+fi
 sha() { awk -v f="$1" '$2 == f { print $1 }' <<<"$sums"; }
 x86=$(sha brasa-x86_64-linux)
 arm=$(sha brasa-aarch64-linux)

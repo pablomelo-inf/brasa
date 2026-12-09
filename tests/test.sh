@@ -677,6 +677,26 @@ cp "$rel/CHANGELOG.md" "$WORK/cl.bak"
 printf '# Changelog\n\n## Unreleased\n\n## 3.0.1\n' > "$rel/CHANGELOG.md"
 ! q prep 3.1.0 && ok "release prep: an empty Unreleased is refused" || fail "release prep: released with nothing in Unreleased"
 cp "$WORK/cl.bak" "$rel/CHANGELOG.md"
+# The version can be a keyword: the next patch, minor or major of TM_VERSION.
+nextv() { # nextv KEYWORD: the version a release prepared with KEYWORD gets, in a copy of the tree
+  local d="$WORK/rel-$1"; rm -rf "$d"; cp -r "$rel" "$d"
+  RELEASE_ROOT="$d" "$REPO/packaging/prepare-release.sh" "$1" >/dev/null 2>&1 && sed -n 's/^TM_VERSION=//p' "$d/bin/tm"
+}
+[ "$(nextv patch)" = 3.0.2 ] && [ "$(nextv minor)" = 3.1.0 ] && [ "$(nextv major)" = 4.0.0 ] \
+  && ok "release prep: patch, minor and major work out the next version" || fail "release prep keywords: $(nextv patch) $(nextv minor) $(nextv major)"
+# "auto" reads Unreleased: BREAKING is a major, an "### Added" section a minor, anything else a patch.
+autov() { # autov 'text of Unreleased': the version "auto" gives
+  local d="$WORK/rel-auto"; rm -rf "$d"; cp -r "$rel" "$d"
+  printf '# Changelog\n\n## Unreleased\n\n%s\n\n## 3.0.1\n\n- Old.\n' "$1" > "$d/CHANGELOG.md"
+  RELEASE_ROOT="$d" "$REPO/packaging/prepare-release.sh" auto >/dev/null 2>&1 && sed -n 's/^TM_VERSION=//p' "$d/bin/tm"
+}
+[ "$(autov '- A fix.')" = 3.0.2 ] && [ "$(autov $'### Fixed\n\n- A fix.')" = 3.0.2 ] && [ "$(autov $'### Changed\n\n- A change.')" = 3.0.2 ] \
+  && ok "release prep auto: fixes and changes make a patch" || fail "release prep auto, patch: $(autov '- A fix.') $(autov $'### Changed\n\n- x')"
+[ "$(autov $'### Added\n\n- A thing.\n\n### Fixed\n\n- A fix.')" = 3.1.0 ] \
+  && ok "release prep auto: an Added section makes a minor" || fail "release prep auto, minor: $(autov $'### Added\n\n- A thing.')"
+[ "$(autov $'### Added\n\n- A thing.\n\n- BREAKING: gone.')" = 4.0.0 ] \
+  && ok "release prep auto: BREAKING makes a major" || fail "release prep auto, major: $(autov $'- BREAKING: gone.')"
+! q prep bump && ok "release prep: another word is refused" || fail "release prep: a word was accepted"
 q prep 3.1.0 && ok "release prep 3.1.0 runs" || fail "release prep 3.1.0 failed"
 grep -qx 'TM_VERSION=3.1.0' "$rel/bin/tm" && grep -qx 'UI_VERSION=3.0.0' "$rel/bin/tm" \
   && ok "release prep: TM_VERSION bumped, the pinned window untouched" || fail "release prep: bin/tm wrong: $(cat "$rel/bin/tm")"
@@ -690,59 +710,20 @@ grep -A1 'name = "brasa"' "$rel/ui/Cargo.lock" | grep -qx 'version = "3.1.0"' \
   && [ "$(awk '/^## 3.1.0$/ { f = 1; next } /^## / { f = 0 } f' "$rel/CHANGELOG.md" | grep -c 'A thing')" = 1 ] \
   && ok "release prep: Unreleased became 3.1.0 and a new empty Unreleased opens" || fail "release prep: CHANGELOG wrong: $(cat "$rel/CHANGELOG.md")"
 
-# --- tagging a release (packaging/tag-release.sh): only the merged commit, only with the versions in step ---
-tagrepo() { git -C "$tagw" "$@"; }
-tagw="$WORK/tagw"; tago="$WORK/tago.git"
-git init -q --bare -b main "$tago"
-git init -q -b main "$tagw"
-tagrepo config user.email t@t; tagrepo config user.name t
-mkdir -p "$tagw/bin" "$tagw/ui"
-printf 'TM_VERSION=3.0.1\n' > "$tagw/bin/tm"
-printf '[package]\nname = "brasa"\nversion = "3.0.1"\n' > "$tagw/ui/Cargo.toml"
-printf '# Changelog\n\n## Unreleased\n\n## 3.0.1\n\n- A thing.\n' > "$tagw/CHANGELOG.md"
-tagrepo add -A; tagrepo commit -qm one; tagrepo remote add origin "$tago"; tagrepo push -q origin main
-tagit() { RELEASE_ROOT="$tagw" "$REPO/packaging/tag-release.sh" "$@"; }
-remote_has() { git -C "$tago" rev-parse -q --verify "refs/tags/$1" >/dev/null; }
-! q tagit && ok "tag release: no version is refused" || fail "tag release: no version was accepted"
-! q tagit 3.0 && ok "tag release: 3.0 is not a version" || fail "tag release: 3.0 was accepted"
-# The bump is made and committed, but the PR is not merged: origin/main still has the old versions.
-tagrepo checkout -q -b release-3.1.0
-sed -i 's/^TM_VERSION=.*/TM_VERSION=3.1.0/' "$tagw/bin/tm"
-sed -i 's/^version = .*/version = "3.1.0"/' "$tagw/ui/Cargo.toml"
-sed -i 's/^## Unreleased$/## Unreleased\n\n## 3.1.0/' "$tagw/CHANGELOG.md"
-tagrepo commit -qam "Release 3.1.0"
-! q tagit 3.1.0 && ! remote_has v3.1.0 && ok "tag release: refused on a branch that is not main" || fail "tag release: tagged from a branch"
-tagrepo checkout -q main
-! q tagit 3.1.0 && ! remote_has v3.1.0 && ok "tag release: refused while main lacks the bump" || fail "tag release: tagged a main without the bump"
-# The PR is merged. Each case below breaks exactly one thing that is checked, so each check is tested alone.
-tagrepo merge -q --ff-only release-3.1.0; tagrepo push -q origin main
-refused() { ! q tagit "$2" && ! remote_has "v$2" && ok "tag release: $1" || fail "tag release: not refused: $1"; }
-# main is behind: origin/main has one more commit, the versions in this clone are right.
-tagrepo commit -q --allow-empty -m later; tagrepo push -q origin main; tagrepo reset -q --hard HEAD~1
-refused "refused when main is behind origin/main (the merge is not pulled)" 3.1.0
-tagrepo pull -q --ff-only origin main
-# One file at a time out of step, committed and pushed (so main is the same as origin/main).
-broken() { # broken "description" version file sed-expression
-  tagrepo checkout -q main; sed -i "$4" "$tagw/$3"; tagrepo commit -qam broken; tagrepo push -q origin main
-  refused "$1" "$2"
-  tagrepo reset -q --hard HEAD~1; tagrepo push -q -f origin main
-}
-broken "refused when TM_VERSION in bin/tm is not the version" 3.1.0 bin/tm 's/^TM_VERSION=.*/TM_VERSION=3.0.9/'
-broken "refused when the window's version in ui/Cargo.toml is not the version" 3.1.0 ui/Cargo.toml 's/^version = .*/version = "3.0.9"/'
-broken "refused when CHANGELOG.md has no section for the version" 3.1.0 CHANGELOG.md 's/^## 3.1.0$/## Unreleased/'
-tagrepo checkout -q -b other
-refused "refused on another branch, even at the same commit as origin/main" 3.1.0
-tagrepo checkout -q main
-echo changed >> "$tagw/bin/tm"
-refused "refused with uncommitted changes in tracked files" 3.1.0
-tagrepo checkout -q bin/tm
-echo stray > "$tagw/stray.gpg"
-q tagit 3.1.0 && remote_has v3.1.0 \
-  && [ "$(git -C "$tago" rev-parse "v3.1.0^{commit}")" = "$(tagrepo rev-parse HEAD)" ] \
-  && ok "tag release: the tag is created at the merged commit and pushed (an untracked file does not matter)" || fail "tag release: 3.1.0 was not tagged"
-! q tagit 3.1.0 && ok "tag release: a version already tagged is refused" || fail "tag release: tagged twice"
-tagrepo tag -d v3.1.0 >/dev/null
-! q tagit 3.1.0 && ok "tag release: refused when the tag exists on the remote only" || fail "tag release: ignored a tag on the remote"
+# --- pinning a release (ui/pin.sh): the version and hashes of a SHA256SUMS in bin/tm ---
+pinroot="$WORK/pin"; mkdir -p "$pinroot/bin"
+printf 'UI_VERSION=3.0.0\nUI_SHA256_X86_64=old\nUI_SHA256_AARCH64=old\nUI_BASE=https://example.invalid\n' > "$pinroot/bin/tm"
+x=$(printf 'x%.0s' {1..64} | tr x a); y=$(printf 'y%.0s' {1..64} | tr y b)
+printf '%s  brasa-x86_64-linux\n%s  brasa-aarch64-linux\n' "$x" "$y" > "$WORK/sums"
+pin() { PIN_ROOT="$pinroot" "$REPO/ui/pin.sh" "$@"; }
+! q pin && ok "pin: no version is refused" || fail "pin: no version was accepted"
+q pin 3.1.0 "$WORK/sums" \
+  && grep -qx 'UI_VERSION=3.1.0' "$pinroot/bin/tm" && grep -qx "UI_SHA256_X86_64=$x" "$pinroot/bin/tm" && grep -qx "UI_SHA256_AARCH64=$y" "$pinroot/bin/tm" \
+  && ok "pin: the version and both hashes come from a local SHA256SUMS" || fail "pin: bin/tm wrong: $(cat "$pinroot/bin/tm")"
+printf '%s  brasa-x86_64-linux\n' "$x" > "$WORK/sums-short"
+cp "$pinroot/bin/tm" "$WORK/tm-before"
+! q pin 3.2.0 "$WORK/sums-short" && cmp -s "$pinroot/bin/tm" "$WORK/tm-before" \
+  && ok "pin: a SHA256SUMS that lacks a file is refused and bin/tm stays" || fail "pin: a short SHA256SUMS was accepted"
 
 echo
 [ "$fails" = 0 ] && echo "all passed" || echo "$fails failed"

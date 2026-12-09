@@ -24,6 +24,7 @@ concurrency:
 
 jobs:
   build:
+    name: Build the site
     if: github.actor == github.repository_owner
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -55,13 +56,14 @@ jobs:
           path: _site
 
   deploy:
+    name: Deploy to GitHub Pages
     needs: build
     if: github.actor == github.repository_owner
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
-      pages: write
-      id-token: write
+      pages: write # deploy to GitHub Pages
+      id-token: write # the deployment proves where it comes from
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

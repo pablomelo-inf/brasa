@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- Release: `make release-tag VERSION=x.y.z` creates and pushes the tag, only from `main` equal to `origin/main`, with the versions in `bin/tm`, `ui/Cargo.toml` and the changelog at that version and no changes in tracked files, and when the tag exists nowhere yet. A tag made before the release PR was merged pointed at the old commit and had to be deleted and made again (it happened with v3.2.0 and v3.4.0).
+- Release: the APT signing subkey's end is checked on every release: it stops if the subkey has expired and warns (`::warning::`) when fewer than 90 days are left, because the key users hold stops verifying that day and a renewed one only reaches them with a release. `docs/apt-key.md` explains how to renew and how to replace the subkey, and why the new key has to be published before the old one is dropped.
+
+- Release: one workflow does the whole release. Run it from Actions on `main` (the version menu starts on `auto`: `BREAKING` in Unreleased is a major, an `### Added` section a minor, anything else a patch): it checks that CI passed on `main`, bumps the versions and the changelog, builds and tests x86_64 and aarch64, signs the APT repository after your approval, and then publishes the release, puts the release commit and the pin of the window on `main`, keeps the repository on the `apt` branch and publishes the site from `main`. It replaces the tag-triggered release, `make release-prep`, `make release-tag`, the separate pin PR and the site job called from the tag (after 3.3.2 and 3.4.0 that deploy finished green and the page kept the old repository). A dry run builds and tests without publishing. Only a GitHub App of this repository bypasses the ruleset of `main` (its key is a secret of the `apt-release` environment, so only the approved job can push there), and the ruleset of the `v*` tags no longer forbids creating them (nothing starts from a tag any more), only changing and deleting them.
 
 ## 3.4.0
 
