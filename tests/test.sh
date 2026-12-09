@@ -695,7 +695,10 @@ autov() { # autov 'text of Unreleased': the version "auto" gives
 [ "$(autov $'### Added\n\n- A thing.\n\n### Fixed\n\n- A fix.')" = 3.1.0 ] \
   && ok "release prep auto: an Added section makes a minor" || fail "release prep auto, minor: $(autov $'### Added\n\n- A thing.')"
 [ "$(autov $'### Added\n\n- A thing.\n\n- BREAKING: gone.')" = 4.0.0 ] \
-  && ok "release prep auto: BREAKING makes a major" || fail "release prep auto, major: $(autov $'- BREAKING: gone.')"
+  && ok "release prep auto: an item that starts with BREAKING makes a major" || fail "release prep auto, major: $(autov $'- BREAKING: gone.')"
+# The word in the middle of a sentence (a note explaining the rule) must not make a major: it did, once.
+[ "$(autov $'- A note: BREAKING in Unreleased is a major.')" = 3.0.2 ] \
+  && ok "release prep auto: the word BREAKING inside a sentence stays a patch" || fail "release prep auto, word inside a sentence: $(autov $'- A note: BREAKING in Unreleased is a major.')"
 ! q prep bump && ok "release prep: another word is refused" || fail "release prep: a word was accepted"
 q prep 3.1.0 && ok "release prep 3.1.0 runs" || fail "release prep 3.1.0 failed"
 grep -qx 'TM_VERSION=3.1.0' "$rel/bin/tm" && grep -qx 'UI_VERSION=3.0.0' "$rel/bin/tm" \

@@ -1,7 +1,7 @@
 name: Release
 
 # The whole release in one run: Actions > Release > Run workflow, on main. The menu starts on auto (the changelog
-# decides: BREAKING major, an "### Added" section minor, else patch); patch, minor, major or an exact version can be
+# decides: an item starting with BREAKING major, an "### Added" section minor, else patch); patch, minor, major or an exact version can be
 # picked instead. The run
 #   1. checks that CI passed on main's commit and makes the release commit (versions and changelog) on a
 #      temporary branch, release/vX.Y.Z;
@@ -20,7 +20,7 @@ on:
   workflow_dispatch:
     inputs:
       bump:
-        description: "What changes in the version. auto reads Unreleased in CHANGELOG.md: BREAKING is a major, an Added section a minor, the rest a patch"
+        description: "What changes in the version. auto reads Unreleased in CHANGELOG.md: an item starting with BREAKING is a major, an Added section a minor, the rest a patch"
         type: choice
         options: [auto, patch, minor, major]
         default: auto
