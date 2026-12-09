@@ -19,11 +19,15 @@ grep -q '^URIs: file:///repo$' "$sources" || { echo "packaging/apt/brasa.sources
 read -r -d '' script <<'INNER' || true
 set -e
 export DEBIAN_FRONTEND=noninteractive
-rm -rf /etc/apt/sources.list.d/* /etc/apt/sources.list
+# The distribution's own sources stay: the package depends on tmux and libc6, which only they have.
 cp /keyring.gpg /usr/share/keyrings/brasa-archive-keyring.gpg
 cp /brasa.sources /etc/apt/sources.list.d/brasa.sources
 apt-get update -qq
-apt-get install -y -qq --no-install-recommends brasa >/dev/null
+# The sources file here has another address than the one in the package (the folder), so dpkg would ask
+# which version to keep, and nobody can answer: keep this one. A user who followed the README has the very
+# same file as the package, and dpkg asks nothing (packaging/test-apt.sh checks that case).
+apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-confold brasa >/tmp/install.log 2>&1 \
+  || { tail -20 /tmp/install.log >&2; exit 1; }
 got=$(dpkg-query -W -f='${Version}' brasa)
 [ "$got" = "$VERSION" ] || { echo "installed $got, expected $VERSION" >&2; exit 1; }
 echo "ok   - apt update and install from the repository give brasa $got"
