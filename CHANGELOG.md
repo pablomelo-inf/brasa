@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 3.4.0
+
 - brasa: the counts in the top bar ("12 in use", "8 free", "5 need attention") are buttons: a click lists only the sessions in that state, together with the text filter, and a second click on the same count lists them all again. When nothing waits any more the list goes back to all.
 
 ## 3.3.2
