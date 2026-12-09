@@ -4,17 +4,22 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch: # the release workflow starts it on main after it pushes there (a push by a workflow starts nothing)
   # Weekly, so CVEs published after the last push still fail the build.
   schedule:
     - cron: "0 6 * * 1"
-  # The release workflow runs all of this first and publishes only if it passes.
-  workflow_call:
 
 permissions:
   contents: read
 
+# A newer push to a pull request replaces its run still going; main and the weekly run are never cancelled.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   security:
+    name: security
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -27,6 +32,7 @@ jobs:
         run: make --no-print-directory audit
 
   lint:
+    name: lint
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -39,6 +45,7 @@ jobs:
         run: python3 site/test_site.py
 
   ui:
+    name: ui
     # The brasa window, same as "make ui-test" and "make ui-smoke": Rust formatting, clippy with warnings
     # as errors, unit and interface tests, then the real window opened headless, then the .deb built from it
     # and installed in clean Ubuntu 22.04 and 24.04 containers (same as "make deb deb-test").
@@ -56,6 +63,7 @@ jobs:
         run: make --no-print-directory ui-release deb deb-test
 
   test:
+    name: test (${{ matrix.ubuntu }})
     # Same containers as "make docker-test": oldest supported tmux (22.04: 3.2a) and current (24.04: 3.4).
     strategy:
       fail-fast: false

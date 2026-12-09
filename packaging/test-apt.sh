@@ -128,6 +128,18 @@ APT_SIGNING_KEY=$(printf "not a key" | base64 -w0) APT_SIGNING_KEY_ID=$sub BRASA
   && fail "junk was accepted as the key" || ok "something that is not a key is refused"
 env -u APT_SIGNING_KEY BRASA_APT_KEYRING="$pubkey" APT_SIGNING_KEY_ID="$sub" "$REPO/packaging/apt-release.sh" "$work/new" "$repo" "$work/bad4" >/dev/null 2>&1 \
   && fail "no key was accepted" || ok "without the key in the environment it stops"
+# The subkey's end: the key users hold stops verifying the day it expires, so a release warns long before and
+# refuses an expired one. APT_NOW moves the script's clock.
+ends=$(gpg --batch --list-secret-keys --with-colons --with-subkey-fingerprints "$key" 2>/dev/null \
+  | awk -F: '$1 == "ssb" { e = $7 } $1 == "fpr" && toupper($10) == toupper(want) && last == "ssb" { print e } { last = $1 }' want="$sub")
+[[ $ends =~ ^[0-9]+$ ]] || fail "the test subkey has no expiry date: [$ends]"
+warn=$(APT_NOW=$((ends - 10 * 86400)) release "$work/new" "$repo" "$work/near" 2>&1 >/dev/null)
+[ -d "$work/near" ] && grep -q 'expires in 10 days' <<<"$warn" \
+  && ok "a subkey that ends in 10 days still signs, with a warning that says so" || fail "near expiry: [$warn]"
+release "$work/new" "$repo" "$work/far" 2>&1 >/dev/null | grep -q expires \
+  && fail "a warning two years before the end" || ok "no warning while the subkey has time"
+APT_NOW=$((ends + 86400)) release "$work/new" "$repo" "$work/expired" >/dev/null 2>&1 \
+  && fail "an expired subkey signed" || { [ ! -e "$work/expired" ] && ok "an expired subkey is refused, nothing left behind"; } || fail "expired left behind"
 
 # --- apt, in clean Ubuntu containers ---
 read -r -d '' script <<'INNER' || true

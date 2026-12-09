@@ -32,6 +32,20 @@ gpg --batch --list-secret-keys --with-colons --with-subkey-fingerprints 2>/dev/n
   | awk -F: -v want="${APT_SIGNING_KEY_ID^^}" '$1 == "fpr" && toupper($10) == want { found = 1 } END { exit !found }' \
   || { echo "APT_SIGNING_KEY has no secret subkey $APT_SIGNING_KEY_ID." >&2; exit 1; }
 
+# The subkey's end. The key users hold stops verifying the day it expires, and they only get a renewed one with a
+# release (the package ships it), so this refuses an expired subkey and warns well before the end:
+# APT_KEY_WARN_DAYS before it (90 by default). See docs/apt-key.md. APT_NOW moves the clock (the tests use it).
+ends=$(gpg --batch --list-secret-keys --with-colons --with-subkey-fingerprints 2>/dev/null \
+  | awk -F: -v want="${APT_SIGNING_KEY_ID^^}" '$1 == "ssb" { e = $7 } $1 == "fpr" && toupper($10) == want && last == "ssb" { print e } { last = $1 }')
+if [ -n "$ends" ]; then
+  now=${APT_NOW:-$(date +%s)}
+  [ "$ends" -gt "$now" ] || { echo "The signing subkey has expired: renew it first (docs/apt-key.md)." >&2; exit 1; }
+  left=$(( (ends - now) / 86400 ))
+  if [ "$left" -lt "${APT_KEY_WARN_DAYS:-90}" ]; then
+    echo "::warning::The APT signing subkey expires in $left days: renew it and release the new keyring before then (docs/apt-key.md)." >&2
+  fi
+fi
+
 # The newest versions of what was published and what is new, together (apt.sh keeps the newest few).
 debs=$work/debs
 mkdir "$debs"
