@@ -10,6 +10,34 @@ pub fn matches(s: &Session, filter_lower: &str) -> bool {
         || s.path.to_lowercase().contains(filter_lower)
 }
 
+/// Which sessions the list shows by state: all, or those in use, free, or waiting for the user. The counts in
+/// the top bar pick one; it adds to the text filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Show {
+    #[default]
+    All,
+    InUse,
+    Free,
+    Attention,
+}
+
+impl Show {
+    /// Whether S is in this state. WAITING: the session waits for the user (the session does not tell).
+    pub fn includes(self, s: &Session, waiting: bool) -> bool {
+        match self {
+            Show::All => true,
+            Show::InUse => s.attached(),
+            Show::Free => !s.attached(),
+            Show::Attention => waiting,
+        }
+    }
+
+    /// The state after a click on CLICKED: that one, or all again when it already was.
+    pub fn toggled(self, clicked: Show) -> Show {
+        if self == clicked { Show::All } else { clicked }
+    }
+}
+
 /// The selected name if it is still shown, else the first shown, else none.
 pub fn keep_selection(shown: &[&Session], selected: Option<&str>) -> Option<String> {
     match selected {
@@ -111,6 +139,32 @@ mod tests {
             window: "bash".into(),
             path: path.into(),
         }
+    }
+
+    #[test]
+    fn a_state_narrows_the_list_to_the_sessions_in_it() {
+        let in_use = s("api", "~/work/api", true);
+        let free = s("book", "~/projects/book", false);
+        // "waiting" says whether the session waits for the user, which the session itself does not tell.
+        assert!(Show::All.includes(&in_use, false) && Show::All.includes(&free, true));
+        assert!(Show::InUse.includes(&in_use, false) && !Show::InUse.includes(&free, false));
+        assert!(Show::Free.includes(&free, false) && !Show::Free.includes(&in_use, false));
+        assert!(Show::Attention.includes(&free, true) && Show::Attention.includes(&in_use, true));
+        assert!(
+            !Show::Attention.includes(&in_use, false) && !Show::Attention.includes(&free, false)
+        );
+    }
+
+    #[test]
+    fn clicking_a_count_picks_its_state_and_clicking_it_again_goes_back_to_all() {
+        assert_eq!(Show::All.toggled(Show::Free), Show::Free);
+        assert_eq!(Show::Free.toggled(Show::Free), Show::All);
+        assert_eq!(
+            Show::Free.toggled(Show::InUse),
+            Show::InUse,
+            "another count replaces it"
+        );
+        assert_eq!(Show::default(), Show::All);
     }
 
     fn list() -> Vec<Session> {

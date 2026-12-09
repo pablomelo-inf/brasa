@@ -102,6 +102,8 @@ pub struct BrasaApp {
     sessions: Vec<Session>,
     selected: Option<String>,
     filter: String,
+    /// The state the counts in the top bar narrow the list to (with the text filter).
+    show: logic::Show,
     preview: String,
     last_save: Option<u64>,
     /// What the window remembers of each session between polls: which ones wait for the user.
@@ -194,6 +196,7 @@ impl BrasaApp {
             sessions: Vec::new(),
             selected: None,
             filter: String::new(),
+            show: logic::Show::default(),
             preview: String::new(),
             last_save: None,
             tracks: HashMap::new(),
@@ -237,14 +240,29 @@ impl BrasaApp {
         self.lang.texts()
     }
 
-    /// The sessions the list shows: the filter's matches, in the list's order.
+    /// The sessions the list shows: those that match the text filter and the state picked in the top bar, in
+    /// the list's order.
     fn shown(&self) -> Vec<&Session> {
         let f = self.filter.to_lowercase();
         self.list_order
             .iter()
             .filter_map(|n| self.sessions.iter().find(|s| &s.name == n))
-            .filter(|s| logic::matches(s, &f))
+            .filter(|s| logic::matches(s, &f) && self.show.includes(s, self.waits(&s.name)))
             .collect()
+    }
+
+    /// Whether the session NAME waits for the user.
+    fn waits(&self, name: &str) -> bool {
+        self.tracks.get(name).is_some_and(|t| t.attention.is_some())
+    }
+
+    /// The selection moves to a listed session when the one selected is not listed any more.
+    fn reselect(&mut self) {
+        let keep = logic::keep_selection(&self.shown(), self.selected.as_deref());
+        if keep != self.selected {
+            self.selected = keep;
+            self.load_preview();
+        }
     }
 
     /// Puts what waits for the user first (the mouse over the list holds the order still).
@@ -822,6 +840,16 @@ impl BrasaApp {
         });
     }
 
+    /// A count in the top bar that is also a button: it narrows the list to that state, and a second click
+    /// on it lists all again.
+    fn count_button(&mut self, ui: &mut egui::Ui, state: logic::Show, text: RichText) {
+        let button = egui::Button::selectable(self.show == state, text).frame_when_inactive(false);
+        if ui.add(button).clicked() {
+            self.show = self.show.toggled(state);
+            self.reselect();
+        }
+    }
+
     fn top_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let t = self.t();
         ui.add_space(6.0);
@@ -834,12 +862,20 @@ impl BrasaApp {
                 RichText::new(t.count(c.total, t.sessions_one, t.sessions_many))
                     .color(color::MUTED),
             );
-            ui.label(RichText::new(fill(t.in_use_n, c.live)).color(color::LIVE));
-            ui.label(RichText::new(t.count(c.free, t.free_one, t.free_many)).color(color::MUTED));
             let waiting = attention::count(&self.tracks);
+            if waiting == 0 && self.show == logic::Show::Attention {
+                // No count left to click to get the list back.
+                self.show = logic::Show::All;
+                self.reselect();
+            }
+            let in_use = RichText::new(fill(t.in_use_n, c.live)).color(color::LIVE);
+            self.count_button(ui, logic::Show::InUse, in_use);
+            let free = RichText::new(t.count(c.free, t.free_one, t.free_many)).color(color::MUTED);
+            self.count_button(ui, logic::Show::Free, free);
             if waiting > 0 {
                 let text = t.count(waiting, t.need_attention_one, t.need_attention_many);
-                ui.label(RichText::new(text).color(color::EMBER).strong());
+                let text = RichText::new(text).color(color::EMBER).strong();
+                self.count_button(ui, logic::Show::Attention, text);
             }
             ui.label(RichText::new(self.saved_label()).color(color::MUTED));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -895,11 +931,7 @@ impl BrasaApp {
         ui.add_space(6.0);
         let focus = std::mem::take(&mut self.focus_filter);
         if field(ui, t.filter, &mut self.filter, focus, f32::INFINITY).changed() {
-            let keep = logic::keep_selection(&self.shown(), self.selected.as_deref());
-            if keep != self.selected {
-                self.selected = keep;
-                self.load_preview();
-            }
+            self.reselect();
         }
         let shown: Vec<Session> = self.shown().into_iter().cloned().collect();
         if shown.is_empty() {
@@ -1788,6 +1820,69 @@ mod tests {
         }
         let h = english(test, f.clone());
         (f, h)
+    }
+
+    #[test]
+    fn clicking_a_count_in_the_header_lists_only_those_sessions() {
+        // "a" is in use; "b" and "c" are free.
+        let (_, mut h) = watched("count-filter");
+        click(&mut h, "2 free");
+        assert_eq!(listed(&h), ["b", "c"]);
+        h.get_by_label("1 in use");
+        h.get_by_label("3 sessions");
+        click(&mut h, "1 in use");
+        assert_eq!(listed(&h), ["a"], "another count replaces the first");
+        click(&mut h, "1 in use");
+        assert_eq!(
+            listed(&h),
+            ["a", "b", "c"],
+            "the same count again lists them all"
+        );
+    }
+
+    #[test]
+    fn the_count_of_sessions_that_wait_lists_them() {
+        let (f, mut h) = watched("count-filter-wait");
+        see(&f, "c", 1001, true);
+        tick(&mut h, &f, 1002);
+        click(&mut h, "1 needs attention");
+        assert_eq!(listed(&h), ["c"]);
+    }
+
+    #[test]
+    fn the_list_goes_back_to_all_when_nothing_waits_any_more() {
+        let (f, mut h) = watched("count-filter-wait-ends");
+        see(&f, "c", 1001, true);
+        tick(&mut h, &f, 1002);
+        click(&mut h, "1 needs attention");
+        // The list is only "c" now, so it is the one on screen, and what is on screen does not wait.
+        tick(&mut h, &f, 1003);
+        assert!(h.query_by_label_contains("attention").is_none());
+        assert_eq!(
+            listed(&h),
+            ["a", "b", "c"],
+            "no count left to click to get them back"
+        );
+    }
+
+    #[test]
+    fn a_count_and_the_text_filter_both_apply() {
+        let (_, mut h) = watched("count-and-text");
+        click(&mut h, "2 free");
+        h.state_mut().filter = "c".into();
+        h.run();
+        assert_eq!(listed(&h), ["c"]);
+        h.state_mut().filter = "a".into();
+        h.run();
+        assert!(listed(&h).is_empty(), "\"a\" is in use, not free");
+    }
+
+    #[test]
+    fn the_selection_moves_to_a_session_that_is_still_listed() {
+        let (_, mut h) = watched("count-selection");
+        assert_eq!(h.state().selected.as_deref(), Some("a"));
+        click(&mut h, "2 free");
+        assert_eq!(h.state().selected.as_deref(), Some("b"));
     }
 
     #[test]
