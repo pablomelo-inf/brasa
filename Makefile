@@ -2,7 +2,7 @@
 
 .DEFAULT_GOAL := help
 DIR := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
-.PHONY: help setup test docker-test audit lint ui ui-test ui-smoke ui-release ui-pin release-prep hooks site site-test site-shots
+.PHONY: help setup test docker-test audit lint ui ui-test ui-smoke ui-release ui-pin release-prep hooks site site-test site-shots apt-test
 
 help:
 	@echo "make setup        Install everything: tmux, config, the tm command, plugins, boot service"
@@ -20,6 +20,7 @@ help:
 	@echo "make ui-pin VERSION=x.y.z  Pin a published release's window (version + SHA256) in bin/tm"
 	@echo "make site         Build the landing page into _site/ (SITE_URL=https://... for another address)"
 	@echo "make site-shots   Retake the window pictures of the landing page (virtual display, throwaway tmux; after make ui)"
+	@echo "make apt-test     Build the APT repository from made-up packages (throwaway key) and use it with apt in Ubuntu 22.04 and 24.04"
 	@echo "make site-test    Test the landing page build (languages, SEO, structured data, nothing personal)"
 	@echo "make hooks        Enable the git hooks of this repo (pre-push: no personal data or secrets in a push)"
 	@echo "Session commands: bin/tm help (after setup, just: tm help)"
@@ -45,6 +46,9 @@ site:
 
 site-shots:
 	@"$(DIR)/site/screenshot.sh"
+
+apt-test:
+	@"$(DIR)/packaging/test-apt.sh"
 
 site-test:
 	@python3 "$(DIR)/site/test_site.py"

@@ -41,6 +41,15 @@ tm completion bash | grep -q _tm && ok "tm completion reads the packaged complet
 [ "$(stat -c '%U %a' /usr/bin/brasa)" = "root 755" ] && ok "brasa is root's, 755" || fail "brasa mode: $(stat -c '%U %a' /usr/bin/brasa)"
 { find /usr/share/brasa \( -type f -o -type d \) -perm /022 | grep -q .; } && fail "something in /usr/share/brasa is writable by others" || ok "nothing in the package is writable by others"
 
+# The APT repository's files come only with a keyring (packaging/apt-stage.sh): when they are there, they are right.
+if [ -e /etc/apt/sources.list.d/brasa.sources ]; then
+  [ -s /usr/share/keyrings/brasa-archive-keyring.gpg ] && grep -q '^Signed-By: /usr/share/keyrings/brasa-archive-keyring.gpg$' /etc/apt/sources.list.d/brasa.sources \
+    && ok "the package added its APT repository, trusted through Signed-By" || fail "APT files wrong"
+  dpkg-query -W -f='${Conffiles}\n' brasa | grep -q '/etc/apt/sources.list.d/brasa.sources' && ok "the sources file is a conffile" || fail "sources file is not a conffile"
+else
+  ok "no APT repository files in this package (no keyring was used to build it)"
+fi
+
 useradd -m tester
 mkdir -p /home/tester/stub /home/tester/.tmx
 # No systemd in a container: the boot step only needs its commands to answer.
@@ -66,7 +75,7 @@ as_user tm save >/dev/null 2>&1; sleep 1
 as_user tmux -S "/home/tester/.tmx/tmux-$(id -u tester)/default" kill-server 2>/dev/null
 
 apt-get remove -y -qq brasa >/dev/null 2>&1
-{ [ ! -e /usr/share/brasa ] && [ ! -e /usr/bin/tm ] && [ ! -e /usr/bin/brasa ]; } && ok "removing the package removes its files" || fail "files left after removal"
+{ [ ! -e /usr/share/brasa ] && [ ! -e /usr/bin/tm ] && [ ! -e /usr/bin/brasa ] && [ ! -e /usr/share/keyrings/brasa-archive-keyring.gpg ]; } && ok "removing the package removes its files" || fail "files left after removal"
 [ "$fails" = 0 ] && echo "all passed" || echo "$fails failed"
 exit $(( fails > 0 ))
 INNER
