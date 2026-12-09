@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Landing page: the window in the page is now a real picture of it, in each language (taken by `make site-shots` on a virtual display with made-up sessions), the pages carry a preview image (`og:image`, Twitter large card) and a `screenshot` in the structured data, and the text lists what 3.2.0 adds to the terminal. The test refuses any PNG with metadata chunks.
 - brasa: the terminal answers the color questions of programs (OSC 4, 10, 11: vim, bat and others pick a light or dark theme from the background, and tmux asks for them) with the window's own colors, and honors a program that changes a color of the palette, the foreground or the background. The search in the window was already marked on screen by tmux; a test now keeps it that way.
 
 ## 3.2.0
