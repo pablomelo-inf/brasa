@@ -51,17 +51,10 @@ def switch(base: str, t: dict, lang: str, texts: dict) -> str:
     return f'<nav class="langs" aria-label="{e(t["lang_label"])}">' + " ".join(items) + "</nav>"
 
 
-def mock(t: dict) -> str:
-    rows = "".join(
-        f'<li class="row{" wait" if wait else ""}"><span class="name">{e(name)}</span><span class="state">{e(state)}</span></li>'
-        for name, state, wait in t["mock_sessions"]
-    )
-    chips = "".join(f'<span class="chip{" on" if i == 0 else ""}">{e(c)}</span>' for i, c in enumerate(t["mock_filters"]))
+def shot(t: dict, lang: str) -> str:
+    """The real window, as a picture taken by screenshot.sh in this language."""
     return f"""<figure class="mock">
-  <div class="window" aria-hidden="true">
-    <div class="side"><div class="chips">{chips}</div><ul>{rows}</ul></div>
-    <div class="screen"><span class="p">$</span> tm ls<br>api&nbsp;&nbsp;&nbsp;&nbsp;1 window<br>notes&nbsp;&nbsp;1 window<br><span class="p">$</span> <span class="cursor"></span></div>
-  </div>
+  <img src="{rel(lang, f"brasa-window-{lang}.png")}" alt="{e(t["shot_alt"])}" width="1100" height="700" loading="lazy">
   <figcaption>{e(t["mock_caption"])}</figcaption>
 </figure>"""
 
@@ -81,6 +74,7 @@ def json_ld(base: str, t: dict, lang: str, ver: str) -> str:
         "url": page_url(base, lang),
         "downloadUrl": f"{REPO_URL}/releases/latest",
         "codeRepository": REPO_URL,
+        "screenshot": f"{base}/brasa-window-{lang}.png",
         "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"},
     }
     faq = {
@@ -123,7 +117,12 @@ def render(base: str, texts: dict, lang: str, ver: str) -> str:
 <meta property="og:url" content="{url}">
 <meta property="og:locale" content="{t["locale"]}">
 <meta property="og:site_name" content="brasa">
-<meta name="twitter:card" content="summary">
+<meta property="og:image" content="{base}/brasa-og-{lang}.png">
+<meta property="og:image:width" content="1100">
+<meta property="og:image:height" content="576">
+<meta property="og:image:alt" content="{e(t["shot_alt"])}">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="{base}/brasa-og-{lang}.png">
 <meta name="theme-color" content="#1A1B1F">
 <link rel="icon" href="{rel(lang, "favicon.svg")}" type="image/svg+xml">
 <link rel="stylesheet" href="{rel(lang, "style.css")}">
@@ -151,7 +150,7 @@ def render(base: str, texts: dict, lang: str, ver: str) -> str:
       <a class="button ghost" href="#install">{e(t["cta_terminal"])}</a>
     </p>
     <ul class="facts">{facts}</ul>
-    {mock(t)}
+    {shot(t, lang)}
   </section>
   <section id="features">
     <h2>{e(t["features_h2"])}</h2>
@@ -230,6 +229,9 @@ def main() -> None:
         (out / folder / "index.html").write_text(render(base, texts, lang, ver))
     shutil.copyfile(HERE / "style.css", out / "style.css")
     shutil.copyfile(HERE / "favicon.svg", out / "favicon.svg")
+    for lang in FOLDERS:
+        for kind in ("window", "og"):
+            shutil.copyfile(HERE / f"brasa-{kind}-{lang}.png", out / f"brasa-{kind}-{lang}.png")
     (out / "sitemap.xml").write_text(sitemap(base))
     (out / "robots.txt").write_text(robots(base))
     (out / "llms.txt").write_text(llms(base, texts, ver))
