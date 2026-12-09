@@ -1,6 +1,8 @@
 # brasa (formerly tmux-guia)
 
-My tmux config plus `tm`, a small command for sessions. Keeps terminals alive across SSH drops and reboots, and lets you attach to the same session from any machine. Needs tmux 3.2+.
+My tmux config plus `tm`, a small command for sessions, and **brasa**, a window to manage them (`tm ui`). Keeps terminals alive across SSH drops and reboots, and lets you attach to the same session from any machine. Needs tmux 3.2+.
+
+**Site:** <https://pablomelo-inf.github.io/brasa/> (Português, [English](https://pablomelo-inf.github.io/brasa/en/), [Español](https://pablomelo-inf.github.io/brasa/es/)).
 
 ## Setup (Ubuntu)
 

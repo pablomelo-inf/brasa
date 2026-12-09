@@ -157,6 +157,12 @@ class SiteTest(unittest.TestCase):
             self.assertTrue(p.meta["og:image:alt"])
             self.assertEqual((p.meta["og:image:width"], p.meta["og:image:height"]), ("1100", "576"))
 
+    def test_the_readme_points_at_the_site_in_its_three_languages(self):
+        base = re.search(r'"SITE_URL", "([^"]+)"', (HERE / "build.py").read_text()).group(1).rstrip("/")
+        readme = (HERE.parent / "README.md").read_text()
+        for url in (f"{base}/", f"{base}/en/", f"{base}/es/"):
+            self.assertIn(url, readme)
+
     def test_the_page_shows_the_real_window_in_its_language(self):
         for lang, p in self.pages.items():
             shots = [i for i in p.images if "brasa-window-" in i.get("src", "")]
