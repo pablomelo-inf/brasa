@@ -690,6 +690,60 @@ grep -A1 'name = "brasa"' "$rel/ui/Cargo.lock" | grep -qx 'version = "3.1.0"' \
   && [ "$(awk '/^## 3.1.0$/ { f = 1; next } /^## / { f = 0 } f' "$rel/CHANGELOG.md" | grep -c 'A thing')" = 1 ] \
   && ok "release prep: Unreleased became 3.1.0 and a new empty Unreleased opens" || fail "release prep: CHANGELOG wrong: $(cat "$rel/CHANGELOG.md")"
 
+# --- tagging a release (packaging/tag-release.sh): only the merged commit, only with the versions in step ---
+tagrepo() { git -C "$tagw" "$@"; }
+tagw="$WORK/tagw"; tago="$WORK/tago.git"
+git init -q --bare -b main "$tago"
+git init -q -b main "$tagw"
+tagrepo config user.email t@t; tagrepo config user.name t
+mkdir -p "$tagw/bin" "$tagw/ui"
+printf 'TM_VERSION=3.0.1\n' > "$tagw/bin/tm"
+printf '[package]\nname = "brasa"\nversion = "3.0.1"\n' > "$tagw/ui/Cargo.toml"
+printf '# Changelog\n\n## Unreleased\n\n## 3.0.1\n\n- A thing.\n' > "$tagw/CHANGELOG.md"
+tagrepo add -A; tagrepo commit -qm one; tagrepo remote add origin "$tago"; tagrepo push -q origin main
+tagit() { RELEASE_ROOT="$tagw" "$REPO/packaging/tag-release.sh" "$@"; }
+remote_has() { git -C "$tago" rev-parse -q --verify "refs/tags/$1" >/dev/null; }
+! q tagit && ok "tag release: no version is refused" || fail "tag release: no version was accepted"
+! q tagit 3.0 && ok "tag release: 3.0 is not a version" || fail "tag release: 3.0 was accepted"
+# The bump is made and committed, but the PR is not merged: origin/main still has the old versions.
+tagrepo checkout -q -b release-3.1.0
+sed -i 's/^TM_VERSION=.*/TM_VERSION=3.1.0/' "$tagw/bin/tm"
+sed -i 's/^version = .*/version = "3.1.0"/' "$tagw/ui/Cargo.toml"
+sed -i 's/^## Unreleased$/## Unreleased\n\n## 3.1.0/' "$tagw/CHANGELOG.md"
+tagrepo commit -qam "Release 3.1.0"
+! q tagit 3.1.0 && ! remote_has v3.1.0 && ok "tag release: refused on a branch that is not main" || fail "tag release: tagged from a branch"
+tagrepo checkout -q main
+! q tagit 3.1.0 && ! remote_has v3.1.0 && ok "tag release: refused while main lacks the bump" || fail "tag release: tagged a main without the bump"
+# The PR is merged. Each case below breaks exactly one thing that is checked, so each check is tested alone.
+tagrepo merge -q --ff-only release-3.1.0; tagrepo push -q origin main
+refused() { ! q tagit "$2" && ! remote_has "v$2" && ok "tag release: $1" || fail "tag release: not refused: $1"; }
+# main is behind: origin/main has one more commit, the versions in this clone are right.
+tagrepo commit -q --allow-empty -m later; tagrepo push -q origin main; tagrepo reset -q --hard HEAD~1
+refused "refused when main is behind origin/main (the merge is not pulled)" 3.1.0
+tagrepo pull -q --ff-only origin main
+# One file at a time out of step, committed and pushed (so main is the same as origin/main).
+broken() { # broken "description" version file sed-expression
+  tagrepo checkout -q main; sed -i "$4" "$tagw/$3"; tagrepo commit -qam broken; tagrepo push -q origin main
+  refused "$1" "$2"
+  tagrepo reset -q --hard HEAD~1; tagrepo push -q -f origin main
+}
+broken "refused when TM_VERSION in bin/tm is not the version" 3.1.0 bin/tm 's/^TM_VERSION=.*/TM_VERSION=3.0.9/'
+broken "refused when the window's version in ui/Cargo.toml is not the version" 3.1.0 ui/Cargo.toml 's/^version = .*/version = "3.0.9"/'
+broken "refused when CHANGELOG.md has no section for the version" 3.1.0 CHANGELOG.md 's/^## 3.1.0$/## Unreleased/'
+tagrepo checkout -q -b other
+refused "refused on another branch, even at the same commit as origin/main" 3.1.0
+tagrepo checkout -q main
+echo changed >> "$tagw/bin/tm"
+refused "refused with uncommitted changes in tracked files" 3.1.0
+tagrepo checkout -q bin/tm
+echo stray > "$tagw/stray.gpg"
+q tagit 3.1.0 && remote_has v3.1.0 \
+  && [ "$(git -C "$tago" rev-parse "v3.1.0^{commit}")" = "$(tagrepo rev-parse HEAD)" ] \
+  && ok "tag release: the tag is created at the merged commit and pushed (an untracked file does not matter)" || fail "tag release: 3.1.0 was not tagged"
+! q tagit 3.1.0 && ok "tag release: a version already tagged is refused" || fail "tag release: tagged twice"
+tagrepo tag -d v3.1.0 >/dev/null
+! q tagit 3.1.0 && ok "tag release: refused when the tag exists on the remote only" || fail "tag release: ignored a tag on the remote"
+
 echo
 [ "$fails" = 0 ] && echo "all passed" || echo "$fails failed"
 # Not "exit $fails": 256 failures would wrap around to 0 (success).

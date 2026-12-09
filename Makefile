@@ -2,7 +2,7 @@
 
 .DEFAULT_GOAL := help
 DIR := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
-.PHONY: help setup test docker-test audit lint ui ui-test ui-smoke ui-release ui-pin release-prep hooks site site-test site-shots apt-test
+.PHONY: help setup test docker-test audit lint ui ui-test ui-smoke ui-release ui-pin release-prep release-tag hooks site site-test site-shots apt-test
 
 help:
 	@echo "make setup        Install everything: tmux, config, the tm command, plugins, boot service"
@@ -16,7 +16,8 @@ help:
 	@echo "make ui-release   The window for this machine's CPU, as released: dist/brasa-ARCH-linux"
 	@echo "make deb           The .deb of this CPU (after make ui-release): dist/brasa_VERSION_ARCH.deb"
 	@echo "make deb-test      Install that .deb in clean Ubuntu 22.04 and 24.04 containers and use it"
-	@echo "make release-prep VERSION=x.y.z  Bump the versions and the changelog for a release (then PR, merge, tag)"
+	@echo "make release-prep VERSION=x.y.z  Bump the versions and the changelog for a release (then PR, merge, release-tag)"
+	@echo "make release-tag VERSION=x.y.z   Tag and push the release, only from the merged main with the versions in step"
 	@echo "make ui-pin VERSION=x.y.z  Pin a published release's window (version + SHA256) in bin/tm"
 	@echo "make site         Build the landing page into _site/ (SITE_URL=https://... for another address)"
 	@echo "make site-shots   Retake the window pictures of the landing page (virtual display, throwaway tmux; after make ui)"
@@ -74,6 +75,9 @@ deb-test:
 
 release-prep:
 	@"$(DIR)/packaging/prepare-release.sh" "$(VERSION)"
+
+release-tag:
+	@"$(DIR)/packaging/tag-release.sh" "$(VERSION)"
 
 ui-pin:
 	@"$(DIR)/ui/pin.sh" "$(VERSION)"
