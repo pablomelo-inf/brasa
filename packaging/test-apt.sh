@@ -29,10 +29,12 @@ GNUPGHOME=$other gpg --batch --quiet --passphrase '' --quick-gen-key "someone el
 GNUPGHOME=$other gpg --batch --export > "$work/other.gpg"
 
 # Made-up packages: brasa 1.0.0 to 1.4.0 for both architectures, plus one that is not brasa.
-mkdeb() { # name version arch
+mkdeb() { # name version arch [depends]
   local d=$work/build/$1_$2_$3
   mkdir -p "$d/DEBIAN" "$d/usr/share/$1"
   printf 'Package: %s\nVersion: %s\nArchitecture: %s\nMaintainer: test <test@example.invalid>\nDescription: test package\n' "$1" "$2" "$3" > "$d/DEBIAN/control"
+  # Like the real package, the release one needs what only the distribution's own sources have.
+  [ -z "${4:-}" ] || printf 'Depends: %s\n' "$4" >> "$d/DEBIAN/control"
   echo "$2" > "$d/usr/share/$1/version"
   dpkg-deb --root-owner-group --build "$d" "$work/debs/$1_$2_$3.deb" >/dev/null
 }
@@ -108,7 +110,7 @@ pubkey=$work/pub.gpg
 gpg --batch --export "$key" > "$pubkey"
 secret_b64=$(gpg --batch --export-secret-subkeys "$key" | base64 -w0)
 mkdir -p "$work/new"
-for a in amd64 arm64; do mkdeb brasa 1.5.0 "$a"; mv "$work/debs/brasa_1.5.0_$a.deb" "$work/new/"; done
+for a in amd64 arm64; do mkdeb brasa 1.5.0 "$a" "tmux (>= 3.2)"; mv "$work/debs/brasa_1.5.0_$a.deb" "$work/new/"; done
 release() { APT_SIGNING_KEY=$secret_b64 APT_SIGNING_KEY_ID=$sub BRASA_APT_KEYRING=$pubkey "$REPO/packaging/apt-release.sh" "$@"; }
 rel=$work/rel
 release "$work/new" "$repo" "$rel" >/dev/null 2>&1 && ok "apt-release.sh signs with the subkey and verifies with the shipped key" || { fail "apt-release.sh failed"; rel=$repo; }
@@ -148,6 +150,10 @@ apt-get install -y -qq brasa=1.2.0 >/tmp/in.log 2>&1 && [ "$(cat /usr/share/bras
 apt-get upgrade -y -qq >/tmp/upg.log 2>&1; [ "$(cat /usr/share/brasa/version)" = 1.4.0 ] && ok "apt upgrade brings the newest" || fail "upgrade left $(cat /usr/share/brasa/version)"
 apt-get remove -y -qq brasa >/dev/null 2>&1; [ ! -e /usr/share/brasa ] && ok "apt remove removes it" || fail "left behind"
 
+# The way the README tells users to start: the very same sources file is already there, so dpkg asks nothing.
+cp /aptsrc /etc/apt/sources.list.d/brasa.sources
+dpkg -i /aptfiles.deb </dev/null >/tmp/same.log 2>&1 && ok "a sources file identical to the package's is accepted with no question" || fail "conffile question or error: $(tail -3 /tmp/same.log)"
+dpkg -P brasa-aptfiles >/dev/null 2>&1; rm -f /etc/apt/sources.list.d/brasa.sources
 # The package's own files: installed, a user's change survives removal, purge takes everything.
 dpkg -i /aptfiles.deb >/dev/null 2>&1; [ -f /etc/apt/sources.list.d/brasa.sources ] && [ -f /usr/share/keyrings/brasa-archive-keyring.gpg ] \
   && ok "installing the package adds the sources file and the key" || fail "package files missing"
@@ -197,6 +203,6 @@ for ubuntu in ${UBUNTU:-22.04 24.04}; do
   echo "== Ubuntu $ubuntu: apt uses the repository =="
   # The repository the release script made, used with the packaging's own sources file.
   UBUNTU=$ubuntu BRASA_APT_KEYRING=$pubkey "$REPO/packaging/apt-verify.sh" "$rel" 1.5.0 || status=1
-  docker run --rm -v "$repo:/repo:ro" -v "$work/other.gpg:/other.gpg:ro" -v "$work/aptfiles.deb:/aptfiles.deb:ro" "$image" bash -c "$script" || status=1
+  docker run --rm -v "$repo:/repo:ro" -v "$work/other.gpg:/other.gpg:ro" -v "$work/aptfiles.deb:/aptfiles.deb:ro" -v "$work/stage/etc/apt/sources.list.d/brasa.sources:/aptsrc:ro" "$image" bash -c "$script" || status=1
 done
 [ "$fails" = 0 ] && [ "$status" = 0 ]
