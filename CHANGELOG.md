@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Release: the site (and the APT repository on it) is no longer published by a job called from the tag; the release's last job starts the site workflow on `main` (`gh workflow run pages.yml --ref main`). After 3.3.2 and 3.4.0 the deploy from the tag finished green but the page kept the old repository until the workflow was run by hand on `main`. The `github-pages` environment then needs only `main`. The "owner only" condition of the site workflow is gone: starting it needs write access, and the environment accepts only `main`.
+
 - Release: `make release-tag VERSION=x.y.z` creates and pushes the tag, only from `main` equal to `origin/main`, with the versions in `bin/tm`, `ui/Cargo.toml` and the changelog at that version and no changes in tracked files, and when the tag exists nowhere yet. A tag made before the release PR was merged pointed at the old commit and had to be deleted and made again (it happened with v3.2.0 and v3.4.0).
 
 ## 3.4.0

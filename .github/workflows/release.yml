@@ -166,9 +166,13 @@ jobs:
   site:
     name: Publish the site, with the APT repository
     needs: apt
-    # The site workflow, called here so it runs as the person who pushed the tag. It builds the page from main.
-    uses: ./.github/workflows/pages.yml # zizmor: ignore[self-repository]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     permissions:
-      contents: read
-      pages: write
-      id-token: write
+      actions: write # start the site workflow
+    steps:
+      # The site is built and deployed from main, never from the tag: the workflow starts on main.
+      - name: Start the site workflow on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main
