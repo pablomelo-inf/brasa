@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- README: the opening paragraph names the window, and the site's address is there in its three languages (a test keeps it in step with the address the site is built for).
+
 ## 3.3.0
 
 - The release workflow publishes the APT repository: after the release, a job that you approve (the `apt-release` environment, which holds the signing subkey; the key that can certify or revoke stays offline) builds and signs it with `packaging/apt-release.sh`, refuses it unless the key shipped in the package verifies it and `apt` installs brasa from it in clean Ubuntu 22.04 and 24.04, keeps it on the `apt` branch (one commit, so the binaries do not pile up) and calls the site workflow, which serves it at `/apt/`. The site workflow now always builds from `main`.
