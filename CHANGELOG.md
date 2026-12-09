@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 3.3.0
+
 - The release workflow publishes the APT repository: after the release, a job that you approve (the `apt-release` environment, which holds the signing subkey; the key that can certify or revoke stays offline) builds and signs it with `packaging/apt-release.sh`, refuses it unless the key shipped in the package verifies it and `apt` installs brasa from it in clean Ubuntu 22.04 and 24.04, keeps it on the `apt` branch (one commit, so the binaries do not pile up) and calls the site workflow, which serves it at `/apt/`. The site workflow now always builds from `main`.
 - The `.deb` can carry brasa's APT repository: `packaging/apt-stage.sh` puts the repository's public key in `/usr/share/keyrings` and `/etc/apt/sources.list.d/brasa.sources` (a conffile, so a change or a deletion by the user is kept and purge removes it) in the package, with the key trusted for this repository only (`Signed-By`). It refuses a keyring that holds a secret key or more than one key, and adds nothing when there is no key file in `packaging/apt/`, so a package never carries a key nobody chose. No key is in the tree yet.
 - `packaging/apt.sh` builds the signed APT repository of the releases (`dists/stable` with `InRelease` and `Release.gpg`, a `pool` with the 3 newest versions per architecture, the public key) with `apt-ftparchive` and `gpg` only, and `make apt-test` checks it with a throwaway key: layout, signatures, and `apt update`, `install`, `upgrade` and `remove` in clean Ubuntu 22.04 and 24.04, plus the refusal of a tampered index and of a key that did not sign it. Nothing is published yet: the signing key and the release workflow come next.
