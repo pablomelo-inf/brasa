@@ -6,6 +6,7 @@ visitors depend on, plus that nothing personal or active ends up in it.
 
 import json
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -162,6 +163,38 @@ class SiteTest(unittest.TestCase):
         readme = (HERE.parent / "README.md").read_text()
         for url in (f"{base}/", f"{base}/en/", f"{base}/es/"):
             self.assertIn(url, readme)
+
+    def test_the_apt_instructions_use_the_address_and_key_the_package_ships(self):
+        root = HERE.parent
+        sources = (root / "packaging/apt/brasa.sources").read_text()
+        url = re.search(r"^URIs: (\S+)", sources, re.M).group(1)
+        fpr = (root / "packaging/apt/fingerprint.txt").read_text().strip()
+        self.assertTrue(url.startswith("https://"), "the repository is reached over https")
+        for lang, folder in LANGS.items():
+            text = (self.out / folder / "index.html").read_text()
+            self.assertIn(f"curl -fsSLO {url}/brasa-archive-keyring.gpg", text, lang)
+            self.assertIn(f"{url}/brasa.sources | sudo tee /etc/apt/sources.list.d/brasa.sources", text, lang)
+            self.assertIn("gpg --show-keys --fingerprint", text, lang)
+            self.assertIn(fpr, text, lang)
+            self.assertIn("apt install brasa", text, lang)
+            self.assertNotIn("{APT_", text, "every placeholder is filled")
+            self.assertNotRegex(text, r"apt-key|trusted=yes|trusted\.gpg", lang)
+        readme = (root / "README.md").read_text()
+        self.assertIn(url, readme)
+        self.assertIn(fpr, readme, "the README shows the same fingerprint")
+
+    def test_the_fingerprint_shown_is_the_one_of_the_key_in_the_package(self):
+        if not shutil.which("gpg"):
+            self.skipTest("gpg is not installed")
+        root = HERE.parent
+        with tempfile.TemporaryDirectory() as home:
+            Path(home).chmod(0o700)
+            out = subprocess.run(
+                ["gpg", "--batch", "--show-keys", "--with-colons", str(root / "packaging/apt/brasa-archive-keyring.gpg")],
+                env={"GNUPGHOME": home, "PATH": "/usr/bin:/bin"}, capture_output=True, text=True, check=True).stdout
+        real = next(l.split(":")[9] for l in out.splitlines() if l.startswith("fpr"))
+        shown = (root / "packaging/apt/fingerprint.txt").read_text().replace(" ", "").strip()
+        self.assertEqual(shown, real)
 
     def test_the_page_shows_the_real_window_in_its_language(self):
         for lang, p in self.pages.items():

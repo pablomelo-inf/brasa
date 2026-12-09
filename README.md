@@ -19,6 +19,22 @@ Clone anywhere: `tm` is a link to wherever you cloned. Without an SSH key on Git
 
 **Upgrading from the make-based `tm` (1.x):** run `make setup` once; it replaces the old alias in `~/.bashrc` (backup kept).
 
+### From the APT repository (recommended)
+
+Add the repository once and brasa updates with `apt upgrade`, like any package. The third command prints the key's fingerprint: check it is `384F 5C50 D120 D17B 3EAF  F433 1CB8 C50F 5AD4 4F09` before you go on.
+
+```sh
+sudo install -d -m 755 /usr/share/keyrings
+curl -fsSLO https://pablomelo-inf.github.io/brasa/apt/brasa-archive-keyring.gpg
+gpg --show-keys --fingerprint brasa-archive-keyring.gpg
+sudo install -m 644 brasa-archive-keyring.gpg /usr/share/keyrings/
+curl -fsSL https://pablomelo-inf.github.io/brasa/apt/brasa.sources | sudo tee /etc/apt/sources.list.d/brasa.sources >/dev/null
+sudo apt update && sudo apt install brasa
+tm setup       # config link, plugins (they come in the package), boot service
+```
+
+The key is trusted for this repository only (`Signed-By`, no `apt-key`). To stop receiving updates, delete `/etc/apt/sources.list.d/brasa.sources`. The repository is signed by a subkey that expires in 2028; the key that can certify or revoke it is kept offline.
+
 ### Or from the .deb
 
 No clone, no `make`, no Rust: download `brasa_X.Y.Z_amd64.deb` (or `_arm64`) and `SHA256SUMS` from the [latest release](https://github.com/pablomelo-inf/brasa/releases/latest), then in that folder:
@@ -29,11 +45,11 @@ sudo apt install ./brasa_X.Y.Z_amd64.deb
 tm setup       # config link, plugins (they come in the package, nothing is downloaded), boot service
 ```
 
-It needs only `tmux` (git is recommended, not required) and puts `tm` and `brasa` in `/usr/bin`, with the menu entry, the man pages (`man tm`) and the completions. From the package, `tm update` says updates come through APT: install the newer `.deb` the same way.
+It needs only `tmux` (git is recommended, not required) and puts `tm` and `brasa` in `/usr/bin`, with the menu entry, the man pages (`man tm`) and the completions. The package also registers the repository above (a file you can delete), so later versions arrive with `apt upgrade`. From the package, `tm update` says updates come through APT.
 
 ## Updating
 
-`tm update` pulls the repo (fast-forward only), re-links, re-pins plugins and the boot unit if they changed, and reloads the config in running sessions.
+`tm update` pulls the repo (fast-forward only), re-links, re-pins plugins and the boot unit if they changed, and reloads the config in running sessions. Installed from the APT repository or the `.deb`, update with `sudo apt update && sudo apt upgrade` instead.
 
 ## Commands
 
