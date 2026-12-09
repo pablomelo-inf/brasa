@@ -1,6 +1,6 @@
 [package]
 name = "brasa"
-version = "3.3.1"
+version = "3.3.2"
 edition = "2024"
 description = "brasa: a window to manage your tmux sessions"
 license = "Apache-2.0"
