@@ -20,9 +20,9 @@ CONTINUUM_SHA=0698e8f4b17d6454c71bf5212895ec055c578da0
 
 # The brasa window (tm ui), the binaries the release workflow publishes. Pinned like the plugins: a version and
 # each file's SHA256, so a download that changed is refused. Empty until a release is pinned: "make ui-pin VERSION=x.y.z".
-UI_VERSION=3.2.0
-UI_SHA256_X86_64=1856d24cc77bf03369ad7395e9ef35206546abd93b7aabe050c7761a102780d7
-UI_SHA256_AARCH64=6c3ca1611067ebfce0ef0786ca377329ee46d678bc130f4aa80e20f2d93c6288
+UI_VERSION=3.3.1
+UI_SHA256_X86_64=f763a735a114e485e4bdcc61daf35b23c4a17ce75e4c94cc87f26209d5810075
+UI_SHA256_AARCH64=5ecd50246451898fc4292d2e535655544c822f2937a8ffc280b664cafaea9b7b
 UI_BASE=https://github.com/pablomelo-inf/brasa/releases/download
 
 PLUGINS=$HOME/.tmux/plugins
