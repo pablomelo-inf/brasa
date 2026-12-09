@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 3.3.2
+
 - The README and the landing page (PT, EN, ES) explain how to install from the APT repository, with the key's fingerprint to check; the address and the fingerprint are read from `packaging/apt/`, where the package takes them too, and tests check that the pages show the key that is in the package. The release also publishes `brasa.sources` next to the key.
 
 ## 3.3.1
