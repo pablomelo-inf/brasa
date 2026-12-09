@@ -48,4 +48,6 @@ gpgv --keyring "$shipped" "$suite/InRelease" >/dev/null 2>&1 \
   || { echo "The key shipped in the package does not verify InRelease: not published." >&2; rm -rf "$out"; exit 1; }
 gpgv --keyring "$shipped" "$suite/Release.gpg" "$suite/Release" >/dev/null 2>&1 \
   || { echo "The key shipped in the package does not verify Release.gpg: not published." >&2; rm -rf "$out"; exit 1; }
+# The sources file the instructions download is the one the package ships.
+cp "$REPO/packaging/apt/brasa.sources" "$out/brasa.sources"
 echo "Verified with the key shipped in the package."

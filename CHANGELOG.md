@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The README and the landing page (PT, EN, ES) explain how to install from the APT repository, with the key's fingerprint to check; the address and the fingerprint are read from `packaging/apt/`, where the package takes them too, and tests check that the pages show the key that is in the package. The release also publishes `brasa.sources` next to the key.
+
 ## 3.3.1
 
 - brasa tests: three tests waited for the text "200" after typing `seq 1 200`, which the shell already echoes with the command, so on a slow runner they went on before anything was printed (`the_history_comes_from_tmux` failed once on the v3.3.1 tag run, which stopped that release); they now wait for the line `200`.

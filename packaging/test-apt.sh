@@ -114,6 +114,7 @@ for a in amd64 arm64; do mkdeb brasa 1.5.0 "$a" "tmux (>= 3.2)"; mv "$work/debs/
 release() { APT_SIGNING_KEY=$secret_b64 APT_SIGNING_KEY_ID=$sub BRASA_APT_KEYRING=$pubkey "$REPO/packaging/apt-release.sh" "$@"; }
 rel=$work/rel
 release "$work/new" "$repo" "$rel" >/dev/null 2>&1 && ok "apt-release.sh signs with the subkey and verifies with the shipped key" || { fail "apt-release.sh failed"; rel=$repo; }
+cmp -s "$rel/brasa.sources" "$REPO/packaging/apt/brasa.sources" && ok "the sources file the instructions download is the packaged one" || fail "brasa.sources not published"
 pool=$(cd "$rel/pool/main/b/brasa" && printf '%s ' *.deb)
 [ "$pool" = "brasa_1.3.0_amd64.deb brasa_1.3.0_arm64.deb brasa_1.4.0_amd64.deb brasa_1.4.0_arm64.deb brasa_1.5.0_amd64.deb brasa_1.5.0_arm64.deb " ] \
   && ok "the new release joins the published ones, the oldest leaves" || fail "pool after release: $pool"

@@ -28,6 +28,22 @@ def version() -> str:
     return m.group(1) if m else "0.0.0"
 
 
+def apt() -> dict:
+    """The APT repository's address and key fingerprint, read from packaging/apt/ where the package takes them
+    too, so the page, the README and the package cannot disagree."""
+    m = re.search(r"^URIs: (\S+)", (REPO / "packaging/apt/brasa.sources").read_text(), re.M)
+    fpr = (REPO / "packaging/apt/fingerprint.txt").read_text().strip()
+    if not m or not fpr:
+        sys.exit("packaging/apt/ has no address or fingerprint for the APT repository")
+    return {"{APT_URL}": m.group(1), "{APT_FPR}": fpr}
+
+
+def fill(text: str) -> str:
+    for key, value in apt().items():
+        text = text.replace(key, value)
+    return text
+
+
 def e(text: str) -> str:
     return html.escape(text, quote=True)
 
@@ -158,6 +174,10 @@ def render(base: str, texts: dict, lang: str, ver: str) -> str:
   </section>
   <section id="install">
     <h2>{e(t["install_h2"])}</h2>
+    <h3>{e(t["install_apt_h3"])}</h3>
+    <p>{e(t["install_apt"])}</p>
+    <pre><code>{e(fill(t["install_apt_cmd"]))}</code></pre>
+    <p>{e(fill(t["install_apt_note"]))}</p>
     <h3>{e(t["install_deb_h3"])}</h3>
     <p>{e(t["install_deb"])}</p>
     <pre><code>{e(t["install_deb_cmd"])}</code></pre>
