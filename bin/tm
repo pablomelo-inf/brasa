@@ -6,7 +6,7 @@
 # shellcheck disable=SC2015,SC2088 # SC2088: "~" appears only in messages shown to the user
 set -uo pipefail
 
-TM_VERSION=3.3.2
+TM_VERSION=3.4.0
 REPO=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)
 # Run from a package (.deb): the file is in the package. It carries brasa, the completions and the plugins
 # (plain folders in plugins/, each with a .brasa-commit file naming the audited commit below it is), so
