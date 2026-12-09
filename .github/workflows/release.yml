@@ -115,3 +115,60 @@ jobs:
             echo "make ui-pin VERSION=${GITHUB_REF_NAME#v}   # then review git diff bin/tm and open a PR"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  apt:
+    name: Sign and publish the APT repository
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # The maintainer approves each run here, and only here is the signing subkey available (a secret of this
+    # environment, limited to v* tags). It holds only the signing subkey: the primary key that can certify
+    # or revoke stays offline.
+    environment: apt-release
+    permissions:
+      contents: write # the "apt" branch, where the repository is kept between releases
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The repository published before (the apt branch, if there is one), and the .deb files of this release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          mkdir new
+          if git ls-remote --exit-code --heads "https://github.com/$GITHUB_REPOSITORY" apt >/dev/null 2>&1; then
+            git clone -q --depth 1 --branch apt "https://github.com/$GITHUB_REPOSITORY" previous
+          fi
+          gh release download "$GITHUB_REF_NAME" --pattern 'brasa_*.deb' --dir new
+          ls new
+      - name: Build and sign it, and check it against the key shipped in the package
+        env:
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+          APT_SIGNING_KEY_ID: ${{ vars.APT_SIGNING_KEY_ID }}
+        run: packaging/apt-release.sh new previous repo
+      - name: apt installs brasa from it, in clean Ubuntu 22.04 and 24.04
+        run: packaging/apt-verify.sh repo "${GITHUB_REF_NAME#v}"
+      - name: Keep it on the apt branch (one commit and no history, so the binaries do not pile up)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd repo
+          git init -q -b apt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "APT repository for $GITHUB_REF_NAME"
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          git -c "http.extraheader=Authorization: basic $auth" push -q --force "https://github.com/$GITHUB_REPOSITORY" HEAD:refs/heads/apt
+
+  site:
+    name: Publish the site, with the APT repository
+    needs: apt
+    # The site workflow, called here so it runs as the person who pushed the tag. It builds the page from main.
+    uses: ./.github/workflows/pages.yml # zizmor: ignore[self-repository]
+    permissions:
+      contents: read
+      pages: write
+      id-token: write

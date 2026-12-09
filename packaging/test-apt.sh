@@ -18,8 +18,11 @@ fail() { echo "FAIL - $1"; fails=$((fails + 1)); }
 # A throwaway key (no passphrase, like the one the CI holds) and another that never signs anything.
 export GNUPGHOME=$work/gnupg
 mkdir -m 700 "$GNUPGHOME"
-gpg --batch --quiet --passphrase '' --quick-gen-key "brasa test repository" ed25519 sign never 2>/dev/null
+# Like the real one: a primary key that only certifies, and a signing subkey (the only part the CI holds).
+gpg --batch --quiet --passphrase '' --quick-gen-key "brasa test repository" ed25519 cert never 2>/dev/null
 key=$(gpg --batch --list-keys --with-colons | awk -F: '$1 == "fpr" { print $10; exit }')
+gpg --batch --quiet --passphrase '' --quick-add-key "$key" ed25519 sign 2y 2>/dev/null
+sub=$(gpg --batch --list-keys --with-colons --with-subkey-fingerprints | awk -F: '$1 == "fpr" { n++; if (n == 2) { print $10; exit } }')
 other=$work/other
 mkdir -m 700 "$other"
 GNUPGHOME=$other gpg --batch --quiet --passphrase '' --quick-gen-key "someone else" ed25519 sign never 2>/dev/null
@@ -100,6 +103,29 @@ BRASA_APT_KEYRING="$repo/brasa-archive-keyring.gpg" "$REPO/packaging/apt-stage.s
 printf 'Package: brasa-aptfiles\nVersion: 1\nArchitecture: all\nMaintainer: test <test@example.invalid>\nDescription: the files of the apt repository\n' > "$work/stage/DEBIAN/control"
 dpkg-deb --root-owner-group --build "$work/stage" "$work/aptfiles.deb" >/dev/null
 
+# --- the release script (packaging/apt-release.sh), with the signing subkey only, as the CI has it ---
+pubkey=$work/pub.gpg
+gpg --batch --export "$key" > "$pubkey"
+secret_b64=$(gpg --batch --export-secret-subkeys "$key" | base64 -w0)
+mkdir -p "$work/new"
+for a in amd64 arm64; do mkdeb brasa 1.5.0 "$a"; mv "$work/debs/brasa_1.5.0_$a.deb" "$work/new/"; done
+release() { APT_SIGNING_KEY=$secret_b64 APT_SIGNING_KEY_ID=$sub BRASA_APT_KEYRING=$pubkey "$REPO/packaging/apt-release.sh" "$@"; }
+rel=$work/rel
+release "$work/new" "$repo" "$rel" >/dev/null 2>&1 && ok "apt-release.sh signs with the subkey and verifies with the shipped key" || { fail "apt-release.sh failed"; rel=$repo; }
+pool=$(cd "$rel/pool/main/b/brasa" && printf '%s ' *.deb)
+[ "$pool" = "brasa_1.3.0_amd64.deb brasa_1.3.0_arm64.deb brasa_1.4.0_amd64.deb brasa_1.4.0_arm64.deb brasa_1.5.0_amd64.deb brasa_1.5.0_arm64.deb " ] \
+  && ok "the new release joins the published ones, the oldest leaves" || fail "pool after release: $pool"
+release "$work/new" "$work/nothing-published-yet" "$work/first" >/dev/null 2>&1 && [ "$(find "$work/first/pool/main/b/brasa" -name '*.deb' | wc -l)" = 2 ] \
+  && ok "the first release works with nothing published before" || fail "first release"
+APT_SIGNING_KEY=$secret_b64 APT_SIGNING_KEY_ID=$sub BRASA_APT_KEYRING="$work/other.gpg" "$REPO/packaging/apt-release.sh" "$work/new" "$repo" "$work/bad1" >/dev/null 2>&1 \
+  && fail "a repository the shipped key cannot verify was accepted" || { [ ! -e "$work/bad1" ] && ok "a signature the key in the package does not verify is refused, nothing left behind"; } || fail "bad1 left behind"
+APT_SIGNING_KEY=$secret_b64 APT_SIGNING_KEY_ID=0000000000000000000000000000000000000000 BRASA_APT_KEYRING=$pubkey "$REPO/packaging/apt-release.sh" "$work/new" "$repo" "$work/bad2" >/dev/null 2>&1 \
+  && fail "a key id not in the key was accepted" || ok "a signing key id that is not in the key is refused"
+APT_SIGNING_KEY=$(printf "not a key" | base64 -w0) APT_SIGNING_KEY_ID=$sub BRASA_APT_KEYRING=$pubkey "$REPO/packaging/apt-release.sh" "$work/new" "$repo" "$work/bad3" >/dev/null 2>&1 \
+  && fail "junk was accepted as the key" || ok "something that is not a key is refused"
+env -u APT_SIGNING_KEY BRASA_APT_KEYRING="$pubkey" APT_SIGNING_KEY_ID="$sub" "$REPO/packaging/apt-release.sh" "$work/new" "$repo" "$work/bad4" >/dev/null 2>&1 \
+  && fail "no key was accepted" || ok "without the key in the environment it stops"
+
 # --- apt, in clean Ubuntu containers ---
 read -r -d '' script <<'INNER' || true
 set -u
@@ -169,6 +195,8 @@ for ubuntu in ${UBUNTU:-22.04 24.04}; do
   image=$(sed -n "s/^FROM \(ubuntu:$ubuntu@sha256:[0-9a-f]*\) AS.*/\1/p" "$REPO/tests/Dockerfile")
   [ -n "$image" ] || { echo "No pinned ubuntu:$ubuntu image in tests/Dockerfile." >&2; exit 1; }
   echo "== Ubuntu $ubuntu: apt uses the repository =="
+  # The repository the release script made, used with the packaging's own sources file.
+  UBUNTU=$ubuntu BRASA_APT_KEYRING=$pubkey "$REPO/packaging/apt-verify.sh" "$rel" 1.5.0 || status=1
   docker run --rm -v "$repo:/repo:ro" -v "$work/other.gpg:/other.gpg:ro" -v "$work/aptfiles.deb:/aptfiles.deb:ro" "$image" bash -c "$script" || status=1
 done
 [ "$fails" = 0 ] && [ "$status" = 0 ]
