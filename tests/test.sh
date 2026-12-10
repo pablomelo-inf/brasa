@@ -527,6 +527,40 @@ touch -d '3 hours ago' "$WORK/fresh/old.txt"; ln -sf old.txt "$WORK/fresh/last"
 q tm _save-hook "$WORK/fresh/new.txt"
 [ $(( $(date +%s) - $(stat -L -c %Y "$WORK/fresh/last") )) -lt 60 ] && [ "$(readlink "$WORK/fresh/last")" = old.txt ] \
   && ok "save hook: renews the date of the last save (a save equal to it is dropped)" || fail "save hook: last is $(( $(date +%s) - $(stat -L -c %Y "$WORK/fresh/last") ))s old"
+# A full disk: resurrect writes an empty or cut off save and points "last" at it anyway, and a restore then
+# brings nothing back. The hook runs before that: the broken file becomes the last good one, so it is dropped.
+full=$WORK/full; mkdir -p "$full"
+for kind in empty cut; do
+  rm -f "$full/new.txt"
+  cp "$WORK/saves/orig.txt" "$full/good.txt"; ln -sfn good.txt "$full/last"; touch -d '3 hours ago' "$full/good.txt"
+  if [ $kind = empty ]; then : > "$full/new.txt"; else head -n 2 "$full/good.txt" > "$full/new.txt"; fi
+  q tm _save-hook "$full/new.txt"
+  cmp -s "$full/new.txt" "$full/good.txt" && [ "$(readlink "$full/last")" = good.txt ] \
+    && [ $(( $(date +%s) - $(stat -c %Y "$full/good.txt") )) -gt 3600 ] \
+    && ok "save hook, $kind save: the last good one stays, and its date is not renewed" || fail "save hook, $kind save"
+done
+rm -f "$full/new.txt"; : > "$full/good.txt"; : > "$full/new.txt"
+tm _save-hook "$full/new.txt" >/dev/null 2>&1 && [ ! -L "$full/new.txt" ] && ok "save hook: with no good save to fall back to, it changes nothing" || fail "save hook, no good save"
+rm -f "$full/new.txt"; cp "$WORK/saves/orig.txt" "$full/new.txt"; ln -sfn /dev/full "$full/new.txt.tm"
+q tm _save-hook "$full/new.txt"
+[ ! -L "$full/new.txt" ] && cmp -s "$full/new.txt" "$WORK/saves/orig.txt" \
+  && ok "save hook: a rewrite that cannot be written does not replace the save" || fail "save hook: the failed rewrite replaced the save"
+rm -f "$full/new.txt.tm"
+
+# doctor: little room for the saves, and a "last" that is already broken.
+dr=$WORK/dr; saves=$dr/home/.local/share/tmux/resurrect; mkdir -p "$saves" "$dr/bin"; chmod 700 "$saves"
+fake_df() { printf '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\necho "d %s %s %s 1%% /"\n' "$(($1 + $2))" "$1" "$2" > "$dr/bin/df"; chmod +x "$dr/bin/df"; }
+dr_doctor() { HOME="$dr/home" XDG_DATA_HOME="$dr/home/.local/share" PATH="$dr/bin:$WORK/bin:$PATH" tm doctor 2>&1; }
+fake_df 10000000 500000; dr_doctor | grep -q "warn  little disk space for the saves: 488 MB free" && ok "doctor: warns under 1 GB free" || fail "doctor, 488 MB: $(dr_doctor)"
+fake_df 96000000 4000000; dr_doctor | grep -q "warn  little disk space" && ok "doctor: warns under 5% free" || fail "doctor, 4%: $(dr_doctor)"
+fake_df 50000000 50000000; dr_doctor | grep -q "little disk space" && fail "doctor: warned with plenty of room" || ok "doctor: no warning with plenty of room"
+cp "$WORK/saves/orig.txt" "$saves/tmux_resurrect_20260101T000000.txt"; : > "$saves/tmux_resurrect_20260102T000000.txt"
+ln -sfn tmux_resurrect_20260102T000000.txt "$saves/last"
+dr_doctor | grep -q "FAIL  the last save is empty or cut off.*ln -sfn tmux_resurrect_20260101T000000.txt" \
+  && ok "doctor: a broken last save, with the command to go back to the good one" || fail "doctor, broken save: $(dr_doctor)"
+ln -sfn tmux_resurrect_20260101T000000.txt "$saves/last"
+dr_doctor | grep -q "last save is empty" && fail "doctor: a good save reported broken" || ok "doctor: a good last save says nothing"
+
 # The hook of tmux.conf: loaded by a tmux server, read back and run as resurrect runs it (show-option, then
 # eval with the save file appended). Reading the file proves nothing: tmux 3.4 returns every $ of an option
 # as \$. The tm it picks must run with the caller's PATH: the save hook calls tmux, wherever it is installed.
