@@ -1,0 +1,44 @@
+Package: brasa
+Architecture: amd64
+Version: 3.5.1
+Priority: optional
+Section: utils
+Maintainer: pablomelo-inf <11925687+pablomelo-inf@users.noreply.github.com>
+Installed-Size: 13992
+Depends: libc6 (>= 2.35), tmux (>= 3.2)
+Recommends: git, libnotify-bin, fonts-noto-color-emoji, libgl1, libegl1, libx11-6, libxcursor1, libxrandr2, libxi6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0
+Filename: pool/main/b/brasa/brasa_3.5.1_amd64.deb
+Size: 5030860
+MD5sum: 7e017980670fdd7dd20b03f81d4f4dbe
+SHA1: e8e6ba41e2d469d545061f75ae83b7655c2ee3b6
+SHA256: f8b0435f795939812817711e4426f535768f903359b9c1563f0eda83cfe460f1
+SHA512: 36eea9e6266bd491ba5fb3d9c9a28d2ce7ba991e651b9febcd847ad236bba7bd74fd2380adc6704d88f69805a08aa6ffaf5a47d0fe427d0c5115536d96a47c50
+Homepage: https://github.com/pablomelo-inf/brasa
+Description: window and commands to manage tmux sessions
+ brasa lists your tmux sessions in a window, with a real terminal for the
+ one selected, and opens, renames, saves and kills them in a click. "tm" does
+ the same from the terminal. Sessions are saved every 15 minutes and come back
+ after a restart (tmux-resurrect and tmux-continuum, included).
+
+Package: brasa
+Architecture: amd64
+Version: 3.5.2
+Priority: optional
+Section: utils
+Maintainer: pablomelo-inf <11925687+pablomelo-inf@users.noreply.github.com>
+Installed-Size: 14012
+Depends: libc6 (>= 2.35), tmux (>= 3.2)
+Recommends: git, libnotify-bin, fonts-noto-color-emoji, libgl1, libegl1, libx11-6, libxcursor1, libxrandr2, libxi6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0
+Filename: pool/main/b/brasa/brasa_3.5.2_amd64.deb
+Size: 5036622
+MD5sum: ba8abadd52b2159590f0945fea2c7504
+SHA1: 7f92253e3f8ea4b73a9aac933d01177a0a2dbb86
+SHA256: 0fd941e49c8d4075475f4af366fe32e4e57187c5c11ca2a9552ec413dff8d421
+SHA512: 9609e34f88cfed4cbc66389698afc8bd0b93ed17adf6e94b21702ea53ee7ee78a03d6d6d3c56f0e8e406a97d9f53e55771a346f878e8de74d82357ae1704845b
+Homepage: https://github.com/pablomelo-inf/brasa
+Description: window and commands to manage tmux sessions
+ brasa lists your tmux sessions in a window, with a real terminal for the
+ one selected, and opens, renames, saves and kills them in a click. "tm" does
+ the same from the terminal. Sessions are saved every 15 minutes and come back
+ after a restart (tmux-resurrect and tmux-continuum, included).
+

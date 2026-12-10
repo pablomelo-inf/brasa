@@ -1,0 +1,42 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+Architectures: amd64 arm64
+Codename: stable
+Components: main
+Date: Thu, 10 Dec 2026 18:40:44 +0000
+Description: brasa, a tmux session manager
+Label: brasa
+Origin: brasa
+Suite: stable
+MD5Sum:
+ 13f5f101b4ec1e2d0ba91af0f8d80f56              183 Release
+ 8e048f56e7b3444a0746ff4865f39568             2312 main/binary-amd64/Packages
+ 10a1357f2c3a049fee0e0adca21bb81a              945 main/binary-amd64/Packages.gz
+ a55cd349f4b9593917721c6faf435380             2312 main/binary-arm64/Packages
+ f1c17c662fa7637e1f4f3155df7f9228              945 main/binary-arm64/Packages.gz
+SHA1:
+ a9bff78ed86eb828669af0b8513b1d23a40d285b              183 Release
+ aab159cfbfb79837740116097246839d6e9882ea             2312 main/binary-amd64/Packages
+ 3ce1f016e771e93932d4a6db20e951a4e878113f              945 main/binary-amd64/Packages.gz
+ 807b2e2d3900eb50c06cf4122380b16961b68e4a             2312 main/binary-arm64/Packages
+ dce6b2002413acf8d5d05c1e1893ae0f7758e12e              945 main/binary-arm64/Packages.gz
+SHA256:
+ d69e9fca359fee5cadc88a743701f4475d91ca541aa095da8bafc48c054c2913              183 Release
+ b750dd6e1c4e5d333882b4202f47181694859c4f3f6da5a0439c644c39756e2f             2312 main/binary-amd64/Packages
+ 653d36c6377b0ae815e868884acae44003a40f886274e56a05b2319d51301bf2              945 main/binary-amd64/Packages.gz
+ 7e1688d64bcc52e710e835a1759397520430a84027245bfe2e844337707a35ae             2312 main/binary-arm64/Packages
+ c1ab43819d42b2333f4b142dc84498a0cae48711bf1e33fbf0954808897f6bc0              945 main/binary-arm64/Packages.gz
+SHA512:
+ 19c996f9b0dd6a0f713f0e467dc17655234d86cd7d5071e760a7792c023189b568f24cbe9170f95c1162294601eb7515af288b5165fb03a3e027368ad5c913f7              183 Release
+ c31bc701cc5be5afb8631bf1fca1672a62393a8e45c7dcf264a460c082aa5b98ad486b94c25b496bae7811a4c5fe886df4b8c98080545935fad329eae19c78ac             2312 main/binary-amd64/Packages
+ a1d2bee633f7168c8d0efe468a9ea000aca227eb70e8575a3c3a0eb6ae0b162ecec15c7b14707b936399cf03f35bf9e28825d8c8f98a859a942248f44ad3307d              945 main/binary-amd64/Packages.gz
+ b57318dc7e5d57ea514cf71353da0c3ddeb5a0e02399d4e66d5fd26d2e636d373c1fa224c6a6cace4f7214799f9c48ecc67d5c18424b14af766f99415897b536             2312 main/binary-arm64/Packages
+ e5bd4b6eb5ee8cbd2c345311ee18597f6faf3e975d9b908ca2a66da535338c5c6381db6039fa3f4ae969a152632e169c96b5cbeeaf717c36dc9f08ea314b0fa7              945 main/binary-arm64/Packages.gz
+-----BEGIN PGP SIGNATURE-----
+
+iHUEARYKAB0WIQRMD/STmUeG1Umxg0a/OgW2CLaq/AUCaxryLAAKCRC/OgW2CLaq
+/LTkAP4iuReo5L/2rgJTxUm154q66PKix4LG0MGlXEeNSDUYogEAxVYHVct9eOZt
+wNilLhMdTv9DN47Gg/iY7ag+PEDPYgo=
+=xIcx
+-----END PGP SIGNATURE-----
