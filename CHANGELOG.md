@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- brasa: a session that waits for you shows a round badge in the list instead of a word in small orange text (which got lost on the selected row and was cut off in a narrow window): a question mark when it asks, a bell, a tick when it finished, three dots when it went quiet. The word is the badge's name for screen readers and shows when the pointer rests on it. The number of windows is no longer on each row (the details on the right still say it).
+
 ## 3.4.2
 
 - Fix: "last save" in the window (and the date of the save `tm` reports) now says when a save last ran. tmux-resurrect drops a save equal to the previous one and leaves `last` alone, so after saving unchanged sessions it kept saying "3 h ago"; the save hook now renews the date of the file `last` points to. Update `~/.local/bin/tm` (`tm update` or reinstall) for the tmux hook to pick it up.
