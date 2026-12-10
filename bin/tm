@@ -555,6 +555,15 @@ cmd_doctor() {
   [ -e "$HOME/.tmux.local.conf" ] && good "local overrides: ~/.tmux.local.conf"
   if [ $PACKAGED = 1 ]; then good "tm from the package"
   elif links_to "$BIN/tm" "$REPO/bin/tm"; then good "~/.local/bin/tm -> repo"; else err "tm is not installed in ~/.local/bin: tm link"; fi
+  # Installed by the package and by hand: what is in ~/.local/bin wins, and "apt upgrade" seems to do nothing.
+  local sys=${BRASA_SYSTEM_SHARE:-/usr/share/brasa} f
+  if [ $PACKAGED = 1 ]; then
+    for f in "$BIN/tm" "$BIN/brasa"; do
+      [ -e "$f" ] && warn "installed twice: $f hides the package's (remove it)"
+    done
+  elif [ -f "$sys/package-mode" ]; then
+    warn "installed twice: the package ($sys) and this repo; ~/.local/bin wins, so update with: tm update"
+  fi
   case ":$PATH:" in *":$BIN:"*) good "~/.local/bin is in PATH" ;; *) warn "~/.local/bin is not in PATH (next login, or add it to your shell rc)" ;; esac
   grep -q "$OLD_ALIAS" "$HOME/.bashrc" 2>/dev/null && err "old make-based alias still in ~/.bashrc: tm link"
   if [ $PACKAGED = 0 ]; then

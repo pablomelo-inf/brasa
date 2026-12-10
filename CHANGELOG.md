@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed
+
+- Installed from the package, the save hook now runs: `tmux.conf` called only `~/.local/bin/tm`, which that installation does not have, so a restored claude pane did not resume its own conversation and the "last save" time was not renewed.
+- `tm doctor` warns when Brasa is installed both by the package and by hand: the copy in `~/.local/bin` wins and `apt upgrade` seems to do nothing.
+
 ## 3.5.0
 
 ### Added
