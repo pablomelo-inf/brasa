@@ -1,13 +1,15 @@
 //! The brasa window. `BrasaApp::ui` draws it; eframe shows it on screen and the tests drive the same
 //! code with egui_kittest, through a fake engine.
 
-use crate::attention::{self, Config as AttentionConfig, Reason, Track};
+use crate::attention::{self, Config as AttentionConfig, Track};
 use crate::config;
 use crate::engine::{Action, Engine};
+use crate::folders;
 use crate::i18n::{Lang, Texts, fill};
 use crate::logic::{self, Age};
 use crate::terminal::{Search, Terminal};
 use crate::tmux::Session;
+use crate::widgets::*;
 use crate::wizard::{Assistant, Page, Progress};
 use eframe::egui::{self, Color32, Key, RichText};
 use std::collections::HashMap;
@@ -76,14 +78,22 @@ pub struct Options {
 /// The question on top of the window, if any.
 enum Dialog {
     Language(Lang),
-    New { name: String, dir: String },
-    Rename { old: String, to: String },
+    /// BROWSING: the folder the picker shows, while it is open.
+    New {
+        name: String,
+        dir: String,
+        browsing: Option<folders::Listing>,
+    },
+    Rename {
+        old: String,
+        to: String,
+    },
     Kill(String),
     About,
 }
 
 /// What the person did in the dialog this frame.
-enum Outcome {
+pub(crate) enum Outcome {
     Keep,
     Close,
     Chose(Lang),
@@ -152,7 +162,7 @@ pub struct BrasaApp {
 }
 
 /// What the person did in the assistant this frame.
-enum Wiz {
+pub(crate) enum Wiz {
     Stay,
     Next,
     Back,
@@ -490,6 +500,7 @@ impl BrasaApp {
         self.open_dialog(Dialog::New {
             name: String::new(),
             dir: "~".into(),
+            browsing: None,
         });
     }
 
@@ -1158,12 +1169,36 @@ impl BrasaApp {
                         return Outcome::Chose(*lang);
                     }
                 }
-                Dialog::New { name, dir } => {
+                Dialog::New {
+                    name,
+                    dir,
+                    browsing,
+                } => {
                     ui.heading(t.new_title);
                     ui.label(RichText::new(t.new_text).color(color::MUTED));
                     ui.add_space(8.0);
                     field(ui, t.name_field, name, focus, f32::INFINITY);
                     field(ui, t.folder, dir, false, f32::INFINITY);
+                    // Nobody remembers a path: the folder can be found by walking through them.
+                    if ui.button(t.browse).clicked() {
+                        *browsing = match browsing {
+                            Some(_) => None,
+                            None => {
+                                Some(folders::Listing::read(folders::start(dir, &self.opts.home)))
+                            }
+                        };
+                    }
+                    if let Some(listing) = browsing.as_ref() {
+                        match folder_browser(ui, t, listing, &self.opts.home) {
+                            Picked::Go(to) => *browsing = Some(folders::Listing::read(to)),
+                            Picked::Use(chosen) => {
+                                *dir = folders::shorten(&chosen, &self.opts.home);
+                                *browsing = None;
+                            }
+                            Picked::Stay => {}
+                        }
+                    }
+                    ui.add_space(6.0);
                     if let Some(o) = buttons(ui, t, t.create, enter) {
                         return confirm(o, || Action::Create {
                             name: name.clone(),
@@ -1267,412 +1302,6 @@ impl eframe::App for BrasaApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         BrasaApp::ui(self, ui);
     }
-}
-
-/// An error from tm, in words for the person: "could not run tm" means it is not installed.
-fn explain(t: &Texts, e: &str) -> String {
-    if e.starts_with("could not run") {
-        t.no_tm.to_string()
-    } else {
-        e.to_string()
-    }
-}
-
-/// A round mark: the ember dot of the logo, the state of a step. Drawn: the built-in fonts have no "●".
-fn dot(ui: &mut egui::Ui, color: Color32, radius: f32) {
-    let side = radius * 2.0 + 2.0;
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
-    ui.painter().circle_filled(rect.center(), radius, color);
-}
-
-/// The mark of the icon (ui/icons/brasa.svg): a prompt and an ember on a dark tile. Drawn, so it
-/// stays sharp at any size and needs no image decoder. NAME is what screen readers say.
-fn logo(ui: &mut egui::Ui, size: f32, name: &str) {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, name));
-    let (p, k) = (ui.painter(), size / 64.0);
-    let at = |x: f32, y: f32| rect.min + egui::vec2(x * k, y * k);
-    p.rect_filled(rect, 14.0 * k, Color32::from_rgb(0x1a, 0x1b, 0x1f));
-    // A thin edge, or the tile disappears into the dark window around it.
-    p.rect_stroke(
-        rect,
-        14.0 * k,
-        egui::Stroke::new(1.0, color::MUTED.gamma_multiply(0.5)),
-        egui::StrokeKind::Inside,
-    );
-    let ink = Color32::from_rgb(0xf2, 0xf1, 0xec);
-    let chevron = [at(16.0, 22.0), at(28.0, 32.0), at(16.0, 42.0)];
-    p.add(egui::Shape::line(
-        chevron.to_vec(),
-        egui::Stroke::new(5.0 * k, ink),
-    ));
-    // Round ends and corner, as in the SVG.
-    for point in chevron {
-        p.circle_filled(point, 2.5 * k, ink);
-    }
-    p.circle_filled(at(41.0, 41.0), 10.0 * k, color::EMBER.gamma_multiply(0.22));
-    p.rect_filled(
-        egui::Rect::from_min_size(at(33.0, 38.0), egui::vec2(16.0 * k, 6.0 * k)),
-        3.0 * k,
-        color::EMBER,
-    );
-    p.circle_filled(at(46.0, 28.0), 2.0 * k, color::SPARK);
-}
-
-/// A menu item with its key shown at the right; off (greyed) when it does not apply.
-fn item(ui: &mut egui::Ui, text: &str, key: &str, enabled: bool) -> egui::Response {
-    let button = egui::Button::new(text).shortcut_text(key);
-    ui.add_enabled(enabled, button)
-}
-
-/// What a session's menu can do (the Session menu and the right-click menu of a row share it).
-#[derive(Clone, Copy)]
-enum SessionChoice {
-    Open,
-    Rename,
-    Detach,
-    Kill,
-}
-
-/// The session actions as menu items, with their keys; the one chosen, if any. DETACH: only a session in use.
-fn session_items(
-    ui: &mut egui::Ui,
-    t: &Texts,
-    has_session: bool,
-    in_use: bool,
-) -> Option<SessionChoice> {
-    let mut chosen = None;
-    if item(ui, t.m_open, "Enter", has_session).clicked() {
-        chosen = Some(SessionChoice::Open);
-    }
-    if item(ui, t.m_rename, "R", has_session).clicked() {
-        chosen = Some(SessionChoice::Rename);
-    }
-    if item(ui, t.m_detach, "D", in_use).clicked() {
-        chosen = Some(SessionChoice::Detach);
-    }
-    ui.separator();
-    if item(ui, t.m_kill, "Del", has_session).clicked() {
-        chosen = Some(SessionChoice::Kill);
-    }
-    chosen
-}
-
-fn muted(text: &str) -> RichText {
-    RichText::new(text).color(color::MUTED)
-}
-
-/// One page of the setup assistant. LANG is the language being picked (first page).
-fn assistant_page(ui: &mut egui::Ui, a: &mut Assistant, lang: &mut Lang) -> Wiz {
-    let t = lang.texts();
-    let mut act = Wiz::Stay;
-    ui.horizontal(|ui| {
-        logo(ui, 40.0, t.logo);
-        ui.label(RichText::new("Brasa").strong().size(24.0));
-    });
-    ui.add_space(20.0);
-    match a.page {
-        Page::Welcome => {
-            ui.heading(RichText::new(t.wiz_welcome).strong());
-            ui.add_space(4.0);
-            ui.label(muted(t.wiz_welcome_text));
-            ui.add_space(16.0);
-            ui.label(RichText::new(t.language).strong());
-            for l in Lang::ALL {
-                ui.radio_value(lang, l, l.texts().name);
-            }
-            ui.add_space(20.0);
-            ui.horizontal(|ui| {
-                if primary(ui, t.next).clicked() {
-                    act = Wiz::Next;
-                }
-                if ui.button(t.not_now).clicked() {
-                    act = Wiz::Close;
-                }
-            });
-        }
-        Page::Choose => {
-            ui.heading(RichText::new(t.wiz_choose).strong());
-            ui.add_space(12.0);
-            let c = &mut a.choices;
-            option(
-                ui,
-                &mut c.settings,
-                t.wiz_settings,
-                t.wiz_settings_text,
-                true,
-            );
-            option(ui, &mut c.command, t.wiz_command, t.wiz_command_text, true);
-            // Off (and shown off) without the settings: it needs their plugins.
-            let mut boot = c.boot && c.settings;
-            option(ui, &mut boot, t.wiz_boot, t.wiz_boot_text, c.settings);
-            if c.settings {
-                c.boot = boot;
-            }
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                if primary(ui, t.apply).clicked() {
-                    act = Wiz::Apply;
-                }
-                if ui.button(t.back).clicked() {
-                    act = Wiz::Back;
-                }
-            });
-        }
-        Page::Run => {
-            let p = &a.progress;
-            let title = if p.done() { t.wiz_done } else { t.wiz_running };
-            ui.heading(RichText::new(title).strong());
-            ui.add_space(12.0);
-            let running = p.next().map(|(i, _)| i).filter(|_| a.running);
-            for (i, step) in p.steps().iter().enumerate() {
-                let state = match p.result(i) {
-                    Some(Ok(())) => color::LIVE,
-                    Some(Err(_)) => color::DANGER,
-                    None if running == Some(i) => color::SPARK,
-                    None => color::IDLE,
-                };
-                ui.horizontal(|ui| {
-                    dot(ui, state, 5.0);
-                    ui.label(step.label(t));
-                });
-            }
-            ui.add_space(12.0);
-            if let Some((_, e)) = p.failure() {
-                ui.label(RichText::new(explain(t, e)).color(color::DANGER));
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if primary(ui, t.retry).clicked() {
-                        act = Wiz::Retry;
-                    }
-                    if ui.button(t.not_now).clicked() {
-                        act = Wiz::Close;
-                    }
-                });
-            } else if p.done() {
-                ui.label(muted(t.wiz_done_text));
-                ui.add_space(12.0);
-                if primary(ui, t.open_brasa).clicked() {
-                    act = Wiz::Close;
-                }
-            }
-        }
-    }
-    act
-}
-
-/// A checkbox with a line under it saying what it does.
-fn option(ui: &mut egui::Ui, value: &mut bool, label: &str, text: &str, enabled: bool) {
-    ui.add_enabled(
-        enabled,
-        egui::Checkbox::new(value, RichText::new(label).strong()),
-    );
-    ui.indent(label, |ui| ui.label(muted(text).small()));
-    ui.add_space(8.0);
-}
-
-/// OK (true) runs the action; Cancel (false) closes the dialog.
-fn confirm(ok: bool, make: impl FnOnce() -> Action) -> Outcome {
-    if ok {
-        Outcome::Run(make())
-    } else {
-        Outcome::Close
-    }
-}
-
-fn primary(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    ui.add(egui::Button::new(RichText::new(text).color(Color32::WHITE).strong()).fill(color::EMBER))
-}
-
-/// A labelled text field (the label is its accessible name too), focused when FOCUS.
-fn field(
-    ui: &mut egui::Ui,
-    label: &str,
-    value: &mut String,
-    focus: bool,
-    width: f32,
-) -> egui::Response {
-    let l = ui.label(RichText::new(label).color(color::MUTED).small());
-    let r = ui
-        .add(egui::TextEdit::singleline(value).desired_width(width))
-        .labelled_by(l.id);
-    if focus {
-        r.request_focus();
-    }
-    ui.add_space(6.0);
-    r
-}
-
-/// OK and Cancel: Some(true) for OK (or Enter), Some(false) for Cancel, None while neither.
-fn buttons(ui: &mut egui::Ui, t: &Texts, ok: &str, enter: bool) -> Option<bool> {
-    let mut out = None;
-    ui.horizontal(|ui| {
-        if primary(ui, ok).clicked() || enter {
-            out = Some(true);
-        }
-        if ui.button(t.cancel).clicked() {
-            out = Some(false);
-        }
-    });
-    out
-}
-
-/// The sessions icon of the bar on the left: a list (dots and lines), lit while the list is open,
-/// with the ember mark on its left edge as VS Code marks the open view.
-fn list_icon(ui: &mut egui::Ui, label: &str, open: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(44.0, 40.0), egui::Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, label));
-    let p = ui.painter();
-    let ink = if open || resp.hovered() {
-        color::ASH
-    } else {
-        color::MUTED
-    };
-    if open {
-        let mark = egui::Rect::from_min_size(rect.min, egui::vec2(2.0, rect.height()));
-        p.rect_filled(mark, 0.0, color::EMBER);
-    }
-    let c = rect.center();
-    for dy in [-6.0, 0.0, 6.0] {
-        p.circle_filled(egui::pos2(c.x - 7.0, c.y + dy), 1.6, ink);
-        p.line_segment(
-            [
-                egui::pos2(c.x - 3.0, c.y + dy),
-                egui::pos2(c.x + 9.0, c.y + dy),
-            ],
-            egui::Stroke::new(1.6, ink),
-        );
-    }
-    resp
-}
-
-/// The badge's word for why a session waits.
-fn reason_text(t: &Texts, r: Reason) -> &'static str {
-    match r {
-        Reason::Asking => t.why_asking,
-        Reason::Bell => t.why_bell,
-        Reason::Done => t.why_done,
-        Reason::Quiet => t.why_quiet,
-    }
-}
-
-/// Side of the round badge of a session that waits, in points.
-const BADGE: f32 = 14.0;
-
-/// The badge of a session that waits: an ember disc with one dark mark for why (a question mark, a bell,
-/// a tick, three dots). The word is its accessible name and shows when the pointer rests on it: the mark
-/// alone, or the colour, would not tell everyone.
-fn attention_badge(ui: &egui::Ui, id: egui::Id, c: egui::Pos2, reason: Reason, why: &str) {
-    let rect = egui::Rect::from_center_size(c, egui::vec2(BADGE, BADGE));
-    let resp = ui.interact(rect, id, egui::Sense::hover());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, why));
-    let p = ui.painter();
-    p.circle_filled(c, BADGE / 2.0, color::EMBER);
-    let ink = egui::Stroke::new(1.4, color::COAL);
-    let at = |dx: f32, dy: f32| egui::pos2(c.x + dx, c.y + dy);
-    match reason {
-        Reason::Asking => {
-            p.text(
-                c,
-                egui::Align2::CENTER_CENTER,
-                "?",
-                egui::FontId::proportional(11.0),
-                color::COAL,
-            );
-        }
-        Reason::Bell => {
-            p.add(egui::Shape::convex_polygon(
-                vec![
-                    at(-1.2, -3.4),
-                    at(1.2, -3.4),
-                    at(2.8, 1.4),
-                    at(3.6, 2.2),
-                    at(-3.6, 2.2),
-                    at(-2.8, 1.4),
-                ],
-                color::COAL,
-                egui::Stroke::NONE,
-            ));
-            p.circle_filled(at(0.0, 3.8), 0.9, color::COAL);
-        }
-        Reason::Done => {
-            p.line_segment([at(-2.8, 0.2), at(-0.9, 2.2)], ink);
-            p.line_segment([at(-0.9, 2.2), at(2.9, -2.2)], ink);
-        }
-        Reason::Quiet => {
-            for dx in [-3.0, 0.0, 3.0] {
-                p.circle_filled(at(dx, 0.0), 1.0, color::COAL);
-            }
-        }
-    }
-    resp.on_hover_text(why);
-}
-
-/// One session in the list: the dot (in use / free), the name, the folder and, when it waits for the user,
-/// the badge saying why. Its accessible name is the session name, so it is found by name (and read by
-/// screen readers).
-fn session_row(
-    ui: &mut egui::Ui,
-    s: &Session,
-    selected: bool,
-    waiting: Option<(Reason, &str)>,
-) -> egui::Response {
-    let (rect, resp) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 46.0), egui::Sense::click());
-    resp.widget_info(|| {
-        egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, selected, &s.name)
-    });
-    let p = ui.painter();
-    if selected {
-        p.rect_filled(rect, 6.0, color::SELECTED);
-        p.rect_filled(
-            egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())),
-            0.0,
-            color::EMBER,
-        );
-    } else if resp.hovered() {
-        p.rect_filled(rect, 6.0, color::RAISED);
-    }
-    if let Some((reason, why)) = waiting {
-        // A session that waits for the user: the ember edge, and the badge saying why.
-        p.rect_filled(
-            egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())),
-            0.0,
-            color::EMBER,
-        );
-        let c = egui::pos2(rect.right() - 12.0 - BADGE / 2.0, rect.center().y);
-        attention_badge(ui, resp.id.with("badge"), c, reason, why);
-    }
-    let p = ui.painter();
-    let state = if s.attached() {
-        color::LIVE
-    } else {
-        color::IDLE
-    };
-    p.circle_filled(egui::pos2(rect.left() + 16.0, rect.center().y), 4.5, state);
-    let x = rect.left() + 30.0;
-    let name = egui::FontId::proportional(14.0);
-    let small = egui::FontId::proportional(12.0);
-    p.text(
-        egui::pos2(x, rect.top() + 7.0),
-        egui::Align2::LEFT_TOP,
-        &s.name,
-        name,
-        color::ASH,
-    );
-    let path_color = if s.path == "~" {
-        color::SPARK
-    } else {
-        color::MUTED
-    };
-    p.text(
-        egui::pos2(x, rect.top() + 26.0),
-        egui::Align2::LEFT_TOP,
-        &s.path,
-        small.clone(),
-        path_color,
-    );
-    resp
 }
 
 #[cfg(test)]
@@ -1802,6 +1431,17 @@ mod tests {
         smoke_file: Option<PathBuf>,
         fonts: Vec<crate::fonts::Font>,
     ) -> Harness<'static, BrasaApp> {
+        window_at(engine, lang_file, smoke_file, fonts, "/home/u")
+    }
+
+    /// The window with HOME as the home folder (the folder picker reads it).
+    fn window_at(
+        engine: Arc<Fake>,
+        lang_file: PathBuf,
+        smoke_file: Option<PathBuf>,
+        fonts: Vec<crate::fonts::Font>,
+        home: &str,
+    ) -> Harness<'static, BrasaApp> {
         let app = BrasaApp::new(
             engine,
             Options {
@@ -1811,7 +1451,7 @@ mod tests {
                 fonts,
                 lang_file: Some(lang_file),
                 locale: "en_US.UTF-8".into(),
-                home: "/home/u".into(),
+                home: home.into(),
                 background: false,
                 smoke_file,
             },
@@ -2194,6 +1834,95 @@ mod tests {
         h.get_by_label("Create").click();
         h.run();
         assert_eq!(calls(&f), [["create", "api2", "/home/u"]]);
+    }
+
+    #[test]
+    fn the_folder_can_be_picked_by_browsing() {
+        let folders = ["alpha", "beta/inner", ".hidden"].map(String::from);
+        let (home, mut h, f) = picker_over("pick", &folders, &["note.txt"]);
+        h.get_by_label("alpha");
+        h.get_by_label("beta");
+        assert!(
+            h.query_by_label("note.txt").is_none(),
+            "files are not folders"
+        );
+        assert!(h.query_by_label(".hidden").is_none());
+        h.get_by_label("beta").click();
+        h.run();
+        h.get_by_label("inner");
+        assert!(h.query_by_label("alpha").is_none(), "now inside beta");
+        h.get_by_label("Up").click();
+        h.run();
+        h.get_by_label("alpha");
+        h.get_by_label("beta").click();
+        h.run();
+        h.get_by_label("Use this folder").click();
+        h.run();
+        let name = h.get_by_label("Name");
+        name.focus();
+        name.type_text("api2");
+        h.run();
+        h.get_by_label("Create").click();
+        h.run();
+        let dir = home.join("beta").display().to_string();
+        assert_eq!(calls(&f), [["create", "api2", dir.as_str()]]);
+    }
+
+    /// The window with a home folder holding the folders NAMES and the FILES, the new-session dialog open on Browse.
+    fn picker_over(
+        test: &str,
+        names: &[String],
+        files: &[&str],
+    ) -> (PathBuf, Harness<'static, BrasaApp>, Arc<Fake>) {
+        let home = std::env::temp_dir().join(format!("brasa-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        for n in names {
+            std::fs::create_dir_all(home.join(n)).unwrap();
+        }
+        for f in files {
+            std::fs::write(home.join(f), "x").unwrap();
+        }
+        let f = fake(&["api"]);
+        let mut h = window_at(
+            f.clone(),
+            lang_file(test, Some("en")),
+            None,
+            Vec::new(),
+            home.to_str().unwrap(),
+        );
+        h.get_by_label("+ New").click();
+        h.run();
+        h.get_by_label("Browse…").click();
+        h.run();
+        (home, h, f)
+    }
+
+    #[test]
+    fn the_picker_reads_the_folder_when_it_moves_not_on_every_frame() {
+        // A folder with many entries, or on a slow disk, would stall every frame if it were read each time.
+        let (home, mut h, _) = picker_over("pick-once", &["one".to_string()], &[]);
+        h.get_by_label("one");
+        std::fs::create_dir(home.join("late")).unwrap();
+        h.run();
+        h.run();
+        assert!(
+            h.query_by_label("late").is_none(),
+            "not read again by a frame"
+        );
+        h.get_by_label("Home").click();
+        h.run();
+        h.get_by_label("late");
+    }
+
+    #[test]
+    fn a_folder_with_thousands_of_entries_draws_only_the_ones_in_view() {
+        let names: Vec<String> = (0..3000).map(|i| format!("d{i:04}")).collect();
+        let (_, h, _) = picker_over("pick-many", &names, &[]);
+        h.get_by_label("d0000");
+        assert!(
+            h.query_by_label("d2999").is_none(),
+            "the last one is far below the view"
+        );
     }
 
     #[test]

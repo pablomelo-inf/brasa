@@ -131,7 +131,7 @@ impl Action {
         match self {
             Action::Create { name, dir } => {
                 let mut args = vec!["create".to_string(), need("The name", name)?];
-                let dir = expand(dir, home);
+                let dir = crate::folders::expand(dir, home);
                 if !dir.is_empty() {
                     args.push(dir);
                 }
@@ -155,18 +155,6 @@ fn need(what: &str, value: &str) -> Result<String, String> {
         Err(format!("{what} is empty"))
     } else {
         Ok(value.to_string())
-    }
-}
-
-/// "~" and "~/x" are the user's home, as in a shell; anything else stays as typed.
-fn expand(dir: &str, home: &str) -> String {
-    let dir = dir.trim();
-    if dir == "~" {
-        home.to_string()
-    } else if let Some(rest) = dir.strip_prefix("~/") {
-        format!("{home}/{rest}")
-    } else {
-        dir.to_string()
     }
 }
 

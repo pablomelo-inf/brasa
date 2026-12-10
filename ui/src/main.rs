@@ -5,11 +5,13 @@ mod app;
 mod attention;
 mod config;
 mod engine;
+mod folders;
 mod fonts;
 mod i18n;
 mod logic;
 mod terminal;
 mod tmux;
+mod widgets;
 mod wizard;
 
 use eframe::egui;
