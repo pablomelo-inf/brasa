@@ -541,6 +541,22 @@ after_update() {
   echo "Up to date: tm $(sed -n 's/^TM_VERSION=//p' "$REPO/bin/tm")"
 }
 
+# For doctor (uses its warn and err): room for the next saves, and a "last" a full disk already broke.
+check_saves() {
+  local used free f
+  read -r _ _ used free _ < <(df -Pk "$SAVES" 2>/dev/null | tail -n 1)
+  if [[ $used =~ ^[0-9]+$ && $free =~ ^[0-9]+$ ]] && [ $((used + free)) -gt 0 ] \
+    && { [ "$free" -lt 1048576 ] || [ $((free * 100 / (used + free))) -lt 5 ]; }; then
+    warn "little disk space for the saves: $((free / 1024)) MB free; with a full disk a save is lost"
+  fi
+  [ -e "$SAVES/last" ] || return 0
+  save_complete "$SAVES/last" && return 0
+  while IFS= read -r f; do
+    save_complete "$f" && { err "the last save is empty or cut off; to go back to the newest good one: ln -sfn ${f##*/} $SAVES/last"; return; }
+  done < <(ls -t -- "$SAVES"/tmux_resurrect_*.txt 2>/dev/null)
+  err "the last save is empty or cut off, and there is no good one in $SAVES"
+}
+
 cmd_doctor() {
   local bad=0
   good() { echo "  ok    $*"; }
@@ -574,6 +590,7 @@ cmd_doctor() {
   else err "plugins not installed: tm plugins"; fi
   if [ -d "$SAVES" ]; then
     [ "$(stat -c %a "$SAVES")" = 700 ] && good "saves are owner-only ($SAVES)" || err "$SAVES is readable by others: chmod 700 it"
+    check_saves
   fi
   if [ -f "$UNIT" ]; then
     render_unit | cmp -s - "$UNIT" && good "boot service up to date" || warn "boot service differs from the repo: tm boot"
@@ -628,6 +645,10 @@ cmd_completion() {
   esac
 }
 
+# A save resurrect wrote whole: panes, and the "state" line it writes last. With the disk full it writes an
+# empty or cut off one, and points "last" at it all the same.
+save_complete() { [ -s "$1" ] && [ -z "$(tail -c 1 -- "$1")" ] && tail -n 1 -- "$1" | grep -q '^state' && grep -q '^pane' -- "$1"; }
+
 # tmux-resurrect runs this on each new save, before it becomes "last" (@resurrect-hook-post-save-layout in tmux.conf).
 # 1. claude panes are saved as "claude --resume ID": "--continue" reopens the newest conversation of the folder,
 #    so panes sharing a folder (or a claude started there outside tmux) got each other's conversation back.
@@ -643,6 +664,15 @@ save_hook() {
   local -a f words rest
   [ -f "$file" ] || return 0
   prev=$(dirname "$file")/last
+  # 5. A broken save must not become "last". The hook runs before resurrect compares the two, so the file becomes
+  #    a link to the last good save (a link takes no disk space): equal to it, resurrect drops it.
+  if ! save_complete "$file"; then
+    if save_complete "$prev" && ! [ "$prev" -ef "$file" ]; then
+      ln -sfn "$(readlink "$prev")" "$file" 2>/dev/null
+      tmux display-message "tm: save not written (disk full?), the last good one is kept" 2>/dev/null
+    fi
+    return 0
+  fi
   # 4. resurrect drops a save equal to the last one and leaves "last" alone, so its date would say when the sessions
   #    last changed, not when they were last saved ("last save 3 h ago" right after a save). Every save passes here,
   #    before that comparison: renew the date of the file "last" points to (a save that differs becomes "last" anyway).
@@ -715,7 +745,9 @@ save_hook() {
       f[10]=":claude ${rest[*]}"
     fi
     (IFS=$'\t'; printf '%s\n' "${f[*]}")
-  done < "$file" > "$tmp" && mv -f "$tmp" "$file"
+  done < "$file" > "$tmp"
+  # The same on the way back: a rewrite cut off by a full disk does not replace what resurrect wrote.
+  if save_complete "$tmp"; then mv -f "$tmp" "$file"; else rm -f -- "$tmp"; fi
 }
 
 # Hidden helpers for the completions and tests.

@@ -1,4 +1,5 @@
 {
-  // Prose and tables are written on long lines on purpose.
-  "config": { "MD013": false, "MD060": false, "MD033": false }
+  // Prose and tables are written on long lines on purpose. MD024: each version of the changelog has its own
+  // "Added" and "Fixed", so only headings repeated under the same parent count.
+  "config": { "MD013": false, "MD060": false, "MD033": false, "MD024": { "siblings_only": true } }
 }
