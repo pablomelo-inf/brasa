@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 3.4.2
+
 - Fix: "last save" in the window (and the date of the save `tm` reports) now says when a save last ran. tmux-resurrect drops a save equal to the previous one and leaves `last` alone, so after saving unchanged sessions it kept saying "3 h ago"; the save hook now renews the date of the file `last` points to. Update `~/.local/bin/tm` (`tm update` or reinstall) for the tmux hook to pick it up.
 
 ## 3.4.1

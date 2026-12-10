@@ -467,7 +467,7 @@ dependencies = [
 
 [[package]]
 name = "brasa"
-version = "3.4.1"
+version = "3.4.2"
 dependencies = [
  "alacritty_terminal",
  "eframe",
