@@ -68,7 +68,7 @@ fn main() -> eframe::Result {
     let opts_fonts = opts.fonts.clone();
     let saved_font = opts.font_file.as_deref().and_then(config::read_name);
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("brasa")
+        .with_title("Brasa")
         // Matches brasa.desktop (StartupWMClass), so the desktop shows the brasa icon for this window.
         .with_app_id("brasa")
         .with_inner_size([1100.0, 700.0])

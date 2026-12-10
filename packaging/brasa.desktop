@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=brasa
+Name=Brasa
 Comment=Manage your tmux sessions
 Exec=tm ui
 Icon=brasa

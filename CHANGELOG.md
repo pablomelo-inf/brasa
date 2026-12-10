@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- brasa: the name is written Brasa, with a capital, wherever it is shown to the person: the window title and header, the assistant, the About box, the menu entry (`Name=` of the desktop file) and the notifications. The command, the package, the icon, the window class and the folders stay `brasa`.
+
 - brasa: a session that waits for you shows a round badge in the list instead of a word in small orange text (which got lost on the selected row and was cut off in a narrow window): a question mark when it asks, a bell, a tick when it finished, three dots when it went quiet. The word is the badge's name for screen readers and shows when the pointer rests on it. The number of windows is no longer on each row (the details on the right still say it).
 
 ## 3.4.2
