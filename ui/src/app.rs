@@ -346,12 +346,6 @@ impl BrasaApp {
 
     fn refresh(&mut self) {
         self.sessions = self.engine.sessions();
-        // The window's own tmux client does not make a session "in use".
-        if let Some(t) = self.terminal.as_ref().filter(|t| !t.exited())
-            && let Some(s) = self.sessions.iter_mut().find(|s| s.name == t.session())
-        {
-            s.clients = s.clients.saturating_sub(1);
-        }
         self.last_save = self.engine.last_save();
         self.watch();
         self.selected = logic::keep_selection(&self.shown(), self.selected.as_deref());
@@ -543,8 +537,18 @@ impl BrasaApp {
         }
     }
 
+    /// Whether a terminal other than the window's own shows S: what "detach" is for. The window's client
+    /// counts as in use, as in "tm ls", but detaching it would only make the window attach again.
+    fn open_elsewhere(&self, s: &Session) -> bool {
+        let here = self
+            .terminal
+            .as_ref()
+            .is_some_and(|t| !t.exited() && t.session() == s.name);
+        s.clients > u32::from(here)
+    }
+
     fn detach(&mut self, ctx: &egui::Context) {
-        if self.current().is_some_and(|s| s.attached()) {
+        if self.current().is_some_and(|s| self.open_elsewhere(s)) {
             self.on_current(Action::Detach, ctx);
         }
     }
@@ -764,9 +768,9 @@ impl BrasaApp {
     /// File, Edit, Session, View, Help: every item is something a button or a key already does.
     fn menu_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let t = self.t();
-        let (has_session, in_use) = (
+        let (has_session, elsewhere) = (
             self.current().is_some(),
-            self.current().is_some_and(|s| s.attached()),
+            self.current().is_some_and(|s| self.open_elsewhere(s)),
         );
         let selection = self.live().is_some_and(|t| t.selection_text().is_some());
         let terminal = self.live().is_some();
@@ -810,7 +814,7 @@ impl BrasaApp {
                 }
             });
             ui.menu_button(t.menu_session, |ui| {
-                if let Some(choice) = session_items(ui, t, has_session, in_use) {
+                if let Some(choice) = session_items(ui, t, has_session, elsewhere) {
                     self.session_choice(choice, ctx);
                 }
             });
@@ -972,7 +976,7 @@ impl BrasaApp {
                         clicked = Some(s.name.clone());
                     }
                     row.context_menu(|ui| {
-                        if let Some(choice) = session_items(ui, t, true, s.attached()) {
+                        if let Some(choice) = session_items(ui, t, true, self.open_elsewhere(s)) {
                             chosen = Some((s.name.clone(), choice));
                         }
                     });
@@ -1013,7 +1017,7 @@ impl BrasaApp {
                     self.ask_kill();
                 }
                 if ui
-                    .add_enabled(s.attached(), egui::Button::new(t.detach))
+                    .add_enabled(self.open_elsewhere(&s), egui::Button::new(t.detach))
                     .clicked()
                 {
                     self.detach(ctx);
@@ -2057,6 +2061,25 @@ mod tests {
         h.get_by_label("Detach").click();
         h.run();
         assert!(calls(&f).is_empty());
+    }
+
+    // The window's own client is a client like any other for the state ("tm ls" says in use), but
+    // detaching it is pointless: the window would attach again at once.
+    #[test]
+    fn the_session_the_window_shows_is_in_use_and_has_nothing_to_detach() {
+        let server = crate::terminal::tests::Server::new("own-client");
+        server.session("api", "hello");
+        // tmux counts one client on "api": the window's.
+        let f = fake(&["api", "book"]);
+        let mut h = english("own-client", f.clone());
+        h.state_mut().terminal =
+            Some(Terminal::attach("api", &server.env, (80, 24), None).unwrap());
+        h.state_mut().refresh();
+        h.run_steps(2);
+        h.get_by_label("1 in use");
+        h.get_by_label("Detach").click();
+        h.run_steps(2);
+        assert!(calls(&f).is_empty(), "only the window shows it");
     }
 
     #[test]

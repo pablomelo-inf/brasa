@@ -1702,7 +1702,7 @@ fn cursor_look(shape: CursorShape, r: egui::Rect, focused: bool) -> (egui::Rect,
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use egui::Event;
     use std::path::PathBuf;
@@ -1710,13 +1710,13 @@ mod tests {
     use std::time::{Duration, Instant};
 
     /// A tmux server of the test's own (its own TMUX_TMPDIR), killed with the value.
-    struct Server {
+    pub(crate) struct Server {
         dir: PathBuf,
-        env: Vec<(String, String)>,
+        pub(crate) env: Vec<(String, String)>,
     }
 
     impl Server {
-        fn new(test: &str) -> Server {
+        pub(crate) fn new(test: &str) -> Server {
             let dir =
                 std::env::temp_dir().join(format!("brasa-term-{test}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
@@ -1736,7 +1736,7 @@ mod tests {
         }
 
         /// A session running a plain sh that first prints GREETING.
-        fn session(&self, name: &str, greeting: &str) {
+        pub(crate) fn session(&self, name: &str, greeting: &str) {
             let cmd = format!("echo {greeting}; PS1='$ ' exec sh");
             self.tmux(&[
                 "-f",

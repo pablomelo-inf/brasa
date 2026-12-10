@@ -6,6 +6,7 @@
 
 - A full disk no longer loses the saved sessions: tmux-resurrect wrote an empty (or cut off) save and made it the last one anyway, so a restore brought nothing back. The save hook now keeps the last good save and says so in the tmux status line. It does not cover the text that was on the screen of each pane (`pane_contents.tar.gz`), which resurrect still overwrites: sessions, windows and folders come back, that text may not.
 - `tm doctor` warns when the disk of the saves has under 1 GB or 5% free, and fails on a last save that is empty or cut off, with the command that goes back to the newest good one.
+- brasa: the session the window is showing is "in use", as `tm ls` says; the window left its own terminal out and showed everything as free. "Detach" stays off while only the window shows the session.
 
 ## 3.5.1
 
