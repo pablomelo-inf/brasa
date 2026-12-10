@@ -376,6 +376,11 @@ if command -v git >/dev/null; then
   mkdir -p "$ph/.local/bin" && : > "$ph/.local/bin/brasa" && chmod +x "$ph/.local/bin/brasa"
   out=$(pk doctor 2>&1); rm "$ph/.local/bin/brasa"
   echo "$out" | grep -q "warn  installed twice.*$ph/.local/bin/brasa" && ok "package: doctor warns about a brasa of ~/.local/bin that hides the package's" || fail "package: doctor, two installs ($out)"
+  printf '#!/bin/sh\necho another program\n' > "$ph/.local/bin/tm"; chmod +x "$ph/.local/bin/tm"
+  out=$(pk doctor 2>&1)
+  echo "$out" | grep -q "installed twice" && fail "package: doctor calls another program's tm a second Brasa ($out)" || ok "package: doctor leaves another program called tm alone"
+  cp "$pkg/bin/tm" "$ph/.local/bin/tm"; out=$(pk doctor 2>&1); rm "$ph/.local/bin/tm"
+  echo "$out" | grep -q "warn  installed twice.*$ph/.local/bin/tm" && ok "package: doctor warns about a tm of ~/.local/bin that hides the package's" || fail "package: doctor, second tm ($out)"
   [ ! -e "$WORK/tpm-install.log" ] && ok "package: TPM's installer is not run (the plugins are already in place)" || fail "package: TPM's installer ran"
   [ ! -e "$WORK/nogit.log" ] && ok "package: git was never run" || fail "package: git was run: $(cat "$WORK/nogit.log")"
   echo y | q pk uninstall
@@ -522,25 +527,27 @@ touch -d '3 hours ago' "$WORK/fresh/old.txt"; ln -sf old.txt "$WORK/fresh/last"
 q tm _save-hook "$WORK/fresh/new.txt"
 [ $(( $(date +%s) - $(stat -L -c %Y "$WORK/fresh/last") )) -lt 60 ] && [ "$(readlink "$WORK/fresh/last")" = old.txt ] \
   && ok "save hook: renews the date of the last save (a save equal to it is dropped)" || fail "save hook: last is $(( $(date +%s) - $(stat -L -c %Y "$WORK/fresh/last") ))s old"
-# The hook of tmux.conf, read back through a tmux server and run as resurrect runs it (show-option, then
-# eval with the save file appended): tmux 3.4 returns every $ of an option as \$, so reading the file proves
-# nothing. It called only ~/.local/bin/tm, which who installs the package does not have.
-mkdir -p "$WORK/hk/home" "$WORK/hk/pkg"
-printf '#!/bin/sh\necho "pkg $*" >> "%s/calls"\n' "$WORK/hk" > "$WORK/hk/pkg/tm"; chmod +x "$WORK/hk/pkg/tm"
-grep '^set -g @resurrect-hook-post-save-layout' "$REPO/tmux.conf" | sed "s|/usr/bin:|$WORK/hk/pkg:/usr/bin:|g" > "$WORK/hk/hook.conf"
-tmux -S "$WORK/hk/sock" -f /dev/null new-session -d && tmux -S "$WORK/hk/sock" source-file "$WORK/hk/hook.conf"
-hook=$(tmux -S "$WORK/hk/sock" show-option -gqv @resurrect-hook-post-save-layout)
-tmux -S "$WORK/hk/sock" kill-server
-run_hook() { : > "$WORK/hk/calls"; HOME="$WORK/hk/home" bash -c 'eval "$0 save.txt"' "$hook" > "$WORK/hk/out" 2>&1; }
-run_hook && [ "$(cat "$WORK/hk/calls")" = "pkg _save-hook save.txt" ] \
-  && ok "save hook line: without ~/.local/bin/tm it runs the package's tm" || fail "save hook line, package: '$(cat "$WORK/hk/calls" "$WORK/hk/out")'"
-mkdir -p "$WORK/hk/home/.local/bin"
-printf '#!/bin/sh\necho "own $*" >> "%s/calls"\n' "$WORK/hk" > "$WORK/hk/home/.local/bin/tm"; chmod +x "$WORK/hk/home/.local/bin/tm"
-run_hook && [ "$(cat "$WORK/hk/calls")" = "own _save-hook save.txt" ] \
-  && ok "save hook line: ~/.local/bin/tm comes first, and only it runs" || fail "save hook line, own: '$(cat "$WORK/hk/calls" "$WORK/hk/out")'"
-none=$(printf '%s' "$hook" | sed "s|~/.local/bin:[^ ]*|$WORK/hk/nowhere|g"); : > "$WORK/hk/calls"
-HOME="$WORK/hk/home" bash -c 'eval "$0 save.txt"' "$none" > "$WORK/hk/out" 2>&1 && [ ! -s "$WORK/hk/calls" ] && [ ! -s "$WORK/hk/out" ] \
-  && ok "save hook line: with no tm at all it does nothing, and does not fail" || fail "save hook line, no tm: '$(cat "$WORK/hk/out")'"
+# The hook of tmux.conf: loaded by a tmux server, read back and run as resurrect runs it (show-option, then
+# eval with the save file appended). Reading the file proves nothing: tmux 3.4 returns every $ of an option
+# as \$. The tm it picks must run with the caller's PATH: the save hook calls tmux, wherever it is installed.
+mkdir -p "$WORK/hk/home" "$WORK/hk/pkg" "$WORK/hk/elsewhere"
+printf '#!/bin/sh\n' > "$WORK/hk/elsewhere/brasa-marker"; chmod +x "$WORK/hk/elsewhere/brasa-marker"
+stub() { printf '#!/bin/sh\ncommand -v brasa-marker >/dev/null || echo "PATH lost" >> "%s/calls"\necho "%s $*" >> "%s/calls"\n' "$WORK/hk" "$2" "$WORK/hk" > "$1"; chmod +x "$1"; }
+sed -n '/^# The tm of ~\/.local\/bin/,/^# Per-machine/p' "$REPO/tmux.conf" | sed "s|/usr/bin/tm|$WORK/hk/pkg/tm|g" > "$WORK/hk/hook.conf"
+load_hook() {
+  HOME="$WORK/hk/home" tmux -S "$WORK/hk/sock" -f /dev/null new-session -d && tmux -S "$WORK/hk/sock" source-file "$WORK/hk/hook.conf"
+  hook=$(tmux -S "$WORK/hk/sock" show-option -gqv @resurrect-hook-post-save-layout)
+  tmux -S "$WORK/hk/sock" kill-server
+  : > "$WORK/hk/calls"
+  [ -z "$hook" ] || HOME="$WORK/hk/home" PATH="$WORK/hk/elsewhere:$PATH" bash -c 'eval "$0 save.txt"' "$hook" > "$WORK/hk/out" 2>&1
+}
+load_hook; [ -z "$hook" ] && ok "save hook line: with no tm at all there is no hook" || fail "save hook line, no tm: '$hook'"
+stub "$WORK/hk/pkg/tm" pkg
+load_hook; [ "$(cat "$WORK/hk/calls")" = "pkg _save-hook save.txt" ] \
+  && ok "save hook line: without ~/.local/bin/tm it runs the package's tm, with the caller's PATH" || fail "save hook line, package: '$(cat "$WORK/hk/calls")'"
+mkdir -p "$WORK/hk/home/.local/bin"; stub "$WORK/hk/home/.local/bin/tm" own
+load_hook; [ "$(cat "$WORK/hk/calls")" = "own _save-hook save.txt" ] \
+  && ok "save hook line: ~/.local/bin/tm comes first, and only it runs, with the caller's PATH" || fail "save hook line, own: '$(cat "$WORK/hk/calls")'"
 kill_tmux
 : > "$WORK/claude.log"; rm -rf "$HOME/.claude"
 

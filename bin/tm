@@ -558,9 +558,9 @@ cmd_doctor() {
   # Installed by the package and by hand: what is in ~/.local/bin wins, and "apt upgrade" seems to do nothing.
   local sys=${BRASA_SYSTEM_SHARE:-/usr/share/brasa} f
   if [ $PACKAGED = 1 ]; then
-    for f in "$BIN/tm" "$BIN/brasa"; do
-      [ -e "$f" ] && warn "installed twice: $f hides the package's (remove it)"
-    done
+    # Only a tm that is Brasa's: another program may have the same short name.
+    grep -qs '^TM_VERSION=' "$BIN/tm" && warn "installed twice: $BIN/tm hides the package's (remove it)"
+    [ -e "$BIN/brasa" ] && warn "installed twice: $BIN/brasa hides the package's (remove it)"
   elif [ -f "$sys/package-mode" ]; then
     warn "installed twice: the package ($sys) and this repo; ~/.local/bin wins, so update with: tm update"
   fi
