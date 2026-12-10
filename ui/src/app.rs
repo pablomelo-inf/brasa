@@ -955,7 +955,7 @@ impl BrasaApp {
                         .get(&s.name)
                         .and_then(|t| t.attention)
                         .map(|a| a.reason);
-                    let row = session_row(ui, s, selected, why.map(|r| reason_text(t, r)));
+                    let row = session_row(ui, s, selected, why.map(|r| (r, reason_text(t, r))));
                     // A right click selects the row, as a left one does, and opens its menu.
                     if row.clicked() || row.secondary_clicked() {
                         clicked = Some(s.name.clone());
@@ -1556,13 +1556,66 @@ fn reason_text(t: &Texts, r: Reason) -> &'static str {
     }
 }
 
-/// One session in the list: the dot (in use / free), the name, the folder and the windows.
-/// Its accessible name is the session name, so it is found by name (and read by screen readers).
+/// Side of the round badge of a session that waits, in points.
+const BADGE: f32 = 14.0;
+
+/// The badge of a session that waits: an ember disc with one dark mark for why (a question mark, a bell,
+/// a tick, three dots). The word is its accessible name and shows when the pointer rests on it: the mark
+/// alone, or the colour, would not tell everyone.
+fn attention_badge(ui: &egui::Ui, id: egui::Id, c: egui::Pos2, reason: Reason, why: &str) {
+    let rect = egui::Rect::from_center_size(c, egui::vec2(BADGE, BADGE));
+    let resp = ui.interact(rect, id, egui::Sense::hover());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, why));
+    let p = ui.painter();
+    p.circle_filled(c, BADGE / 2.0, color::EMBER);
+    let ink = egui::Stroke::new(1.4, color::COAL);
+    let at = |dx: f32, dy: f32| egui::pos2(c.x + dx, c.y + dy);
+    match reason {
+        Reason::Asking => {
+            p.text(
+                c,
+                egui::Align2::CENTER_CENTER,
+                "?",
+                egui::FontId::proportional(11.0),
+                color::COAL,
+            );
+        }
+        Reason::Bell => {
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    at(-1.2, -3.4),
+                    at(1.2, -3.4),
+                    at(2.8, 1.4),
+                    at(3.6, 2.2),
+                    at(-3.6, 2.2),
+                    at(-2.8, 1.4),
+                ],
+                color::COAL,
+                egui::Stroke::NONE,
+            ));
+            p.circle_filled(at(0.0, 3.8), 0.9, color::COAL);
+        }
+        Reason::Done => {
+            p.line_segment([at(-2.8, 0.2), at(-0.9, 2.2)], ink);
+            p.line_segment([at(-0.9, 2.2), at(2.9, -2.2)], ink);
+        }
+        Reason::Quiet => {
+            for dx in [-3.0, 0.0, 3.0] {
+                p.circle_filled(at(dx, 0.0), 1.0, color::COAL);
+            }
+        }
+    }
+    resp.on_hover_text(why);
+}
+
+/// One session in the list: the dot (in use / free), the name, the folder and, when it waits for the user,
+/// the badge saying why. Its accessible name is the session name, so it is found by name (and read by
+/// screen readers).
 fn session_row(
     ui: &mut egui::Ui,
     s: &Session,
     selected: bool,
-    waiting: Option<&str>,
+    waiting: Option<(Reason, &str)>,
 ) -> egui::Response {
     let (rect, resp) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 46.0), egui::Sense::click());
@@ -1580,21 +1633,17 @@ fn session_row(
     } else if resp.hovered() {
         p.rect_filled(rect, 6.0, color::RAISED);
     }
-    if let Some(why) = waiting {
-        // A session that waits for the user: the ember edge, and why.
+    if let Some((reason, why)) = waiting {
+        // A session that waits for the user: the ember edge, and the badge saying why.
         p.rect_filled(
             egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())),
             0.0,
             color::EMBER,
         );
-        p.text(
-            egui::pos2(rect.right() - 10.0, rect.top() + 6.0),
-            egui::Align2::RIGHT_TOP,
-            why,
-            egui::FontId::proportional(11.0),
-            color::EMBER,
-        );
+        let c = egui::pos2(rect.right() - 12.0 - BADGE / 2.0, rect.center().y);
+        attention_badge(ui, resp.id.with("badge"), c, reason, why);
     }
+    let p = ui.painter();
     let state = if s.attached() {
         color::LIVE
     } else {
@@ -1622,13 +1671,6 @@ fn session_row(
         &s.path,
         small.clone(),
         path_color,
-    );
-    p.text(
-        egui::pos2(rect.right() - 10.0, rect.center().y),
-        egui::Align2::RIGHT_CENTER,
-        s.windows.to_string(),
-        small,
-        color::MUTED,
     );
     resp
 }
@@ -1896,6 +1938,20 @@ mod tests {
         tick(&mut h, &f, 1020);
         assert_eq!(listed(&h), ["c", "a", "b"]);
         h.get_by_label_contains("1 needs attention");
+    }
+
+    #[test]
+    fn a_session_that_waits_has_a_badge_named_for_why() {
+        let (f, mut h) = watched("attention-badge");
+        assert!(h.query_by_label("quiet").is_none());
+        assert!(h.query_by_label("bell").is_none());
+        see(&f, "c", 1005, false);
+        tick(&mut h, &f, 1006);
+        tick(&mut h, &f, 1020);
+        h.get_by_label("quiet");
+        see(&f, "b", 1021, true);
+        tick(&mut h, &f, 1022);
+        h.get_by_label("bell");
     }
 
     #[test]
