@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 3.5.0
+
 ### Added
 
 - brasa: the new-session dialog has a **Browse…** button next to the folder: it opens the folders one at a time (a click goes in, Up goes back, Home goes to the home folder) and **Use this folder** writes the path in the field, so nobody has to remember or type it. It lists only folders, leaves out the ones that start with a dot, and needs nothing but the window itself.
