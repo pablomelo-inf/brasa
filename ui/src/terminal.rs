@@ -73,6 +73,20 @@ struct Shared {
     exited: AtomicBool,
     /// The program rang the bell since the window last looked.
     bell: AtomicBool,
+    /// The same, for the attention rules: tmux keeps no bell flag for a session that has a client.
+    rang: AtomicBool,
+    /// Off the screen: its output draws nothing and its copies leave the clipboard alone.
+    hidden: AtomicBool,
+}
+
+impl Shared {
+    /// The window's context, while the terminal is on the screen.
+    fn on_screen(&self) -> Option<egui::Context> {
+        let ctx = self.repaint.lock().unwrap();
+        ctx.as_ref()
+            .filter(|_| !self.hidden.load(Ordering::SeqCst))
+            .cloned()
+    }
 }
 
 #[derive(Clone)]
@@ -92,7 +106,7 @@ impl EventListener for Listener {
             }
             // A copy made inside tmux (OSC 52; programs in it may copy, never read the clipboard).
             TermEvent::ClipboardStore(_, text) => {
-                if let Some(ctx) = self.0.repaint.lock().unwrap().as_ref() {
+                if let Some(ctx) = self.0.on_screen() {
                     ctx.copy_text(text);
                 }
             }
@@ -107,12 +121,13 @@ impl EventListener for Listener {
             }
             TermEvent::Bell => {
                 self.0.bell.store(true, Ordering::SeqCst);
+                self.0.rang.store(true, Ordering::SeqCst);
                 if let Some(ctx) = self.0.repaint.lock().unwrap().as_ref() {
                     ctx.request_repaint();
                 }
             }
             TermEvent::Wakeup => {
-                if let Some(ctx) = self.0.repaint.lock().unwrap().as_ref() {
+                if let Some(ctx) = self.0.on_screen() {
                     ctx.request_repaint();
                 }
             }
@@ -548,6 +563,7 @@ impl Terminal {
         })
     }
 
+    #[cfg(test)]
     pub fn session(&self) -> &str {
         &self.session
     }
@@ -571,16 +587,46 @@ impl Terminal {
         rows.join("\n")
     }
 
-    /// Moves this same tmux client to SESSION (no new attach, so nothing flickers).
-    pub fn switch(&mut self, session: &str) -> Result<(), String> {
-        let tty = self
-            .client_tty()
-            .ok_or("the window's tmux client is gone")?;
-        let target = format!("={session}");
-        self.tmux(&["switch-client", "-c", &tty, "-t", &target])?;
-        self.session = session.to_string();
+    /// The session of each tmux client by its process, on this terminal's server.
+    pub fn client_sessions(&self) -> HashMap<u32, String> {
+        let format = "#{client_pid} #{session_name}";
+        let out = self
+            .tmux(&["list-clients", "-F", format])
+            .unwrap_or_default();
+        out.lines()
+            .filter_map(|l| {
+                let (pid, session) = l.split_once(' ')?;
+                Some((pid.parse().ok()?, session.to_string()))
+            })
+            .collect()
+    }
+
+    /// The process of this terminal's tmux client.
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// The client is on SESSION now: it was renamed, or switched from inside the terminal.
+    pub fn moved_to(&mut self, session: String) {
+        self.session = session;
         self.history_at = Instant::now() - HISTORY_EVERY;
-        Ok(())
+    }
+
+    /// Off the screen: the program loses the focus, if it was told it had it.
+    pub fn hide(&mut self) {
+        self.shared.hidden.store(true, Ordering::SeqCst);
+        if self.told_focus == Some(true) {
+            self.report_focus(false);
+        }
+    }
+
+    pub fn unhide(&mut self) {
+        self.shared.hidden.store(false, Ordering::SeqCst);
+    }
+
+    /// Whether the bell rang since the last call.
+    pub fn take_rang(&self) -> bool {
+        self.shared.rang.swap(false, Ordering::SeqCst)
     }
 
     /// How long the session's history is and where the screen is in it, as tmux says.
@@ -1195,17 +1241,6 @@ impl Terminal {
         }
     }
 
-    /// This client's terminal device, as tmux names it ("/dev/pts/7").
-    fn client_tty(&self) -> Option<String> {
-        let out = self
-            .tmux(&["list-clients", "-F", "#{client_pid} #{client_tty}"])
-            .ok()?;
-        out.lines().find_map(|l| {
-            let (pid, tty) = l.split_once(' ')?;
-            (pid == self.pid.to_string()).then(|| tty.to_string())
-        })
-    }
-
     fn tmux(&self, args: &[&str]) -> Result<String, String> {
         let out = Command::new("tmux")
             .args(args)
@@ -1725,7 +1760,7 @@ pub(crate) mod tests {
             Server { dir, env }
         }
 
-        fn tmux(&self, args: &[&str]) -> String {
+        pub(crate) fn tmux(&self, args: &[&str]) -> String {
             let out = Command::new("tmux")
                 .args(args)
                 .envs(self.env.iter().cloned())
@@ -1789,19 +1824,6 @@ pub(crate) mod tests {
         until("the session's screen", &t, |x| x.contains("hello-from-one"));
         t.send(b"echo brasa-$((40+2))\r".to_vec());
         until("the typed command's output", &t, |x| x.contains("brasa-42"));
-    }
-
-    #[test]
-    fn switching_moves_the_same_client() {
-        let s = Server::new("switch");
-        s.session("one", "hello-from-one");
-        s.session("two", "hello-from-two");
-        let mut t = Terminal::attach("one", &s.env, (80, 24), None).unwrap();
-        until("the first session", &t, |x| x.contains("hello-from-one"));
-        t.switch("two").unwrap();
-        until("the second session", &t, |x| x.contains("hello-from-two"));
-        assert_eq!(t.session(), "two");
-        assert_eq!(s.tmux(&["list-clients", "-F", "#{session_name}"]), "two\n");
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! The brasa window. `BrasaApp::ui` draws it; eframe shows it on screen and the tests drive the same
 //! code with egui_kittest, through a fake engine.
 
-use crate::attention::{self, Config as AttentionConfig, Track};
+use crate::attention::{self, Config as AttentionConfig, Seen, Track};
 use crate::config;
 use crate::engine::{Action, Engine};
 use crate::folders;
@@ -12,7 +12,7 @@ use crate::tmux::Session;
 use crate::widgets::*;
 use crate::wizard::{Assistant, Page, Progress};
 use eframe::egui::{self, Color32, Key, RichText};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -145,9 +145,15 @@ pub struct BrasaApp {
     /// The terminal on the right: one tmux client that follows the selection. Its widget's id (to
     /// know when it has the keyboard) and when it was last opened (a session that will not attach
     /// is not retried every frame).
-    terminal: Option<Terminal>,
+    /// A tmux client for each session opened in the window, by name: it stays "in use" until detached.
+    terminals: HashMap<String, Terminal>,
+    /// The session whose terminal is on the screen.
+    on_screen: Option<String>,
+    /// Detached on purpose: not attached again until it is chosen again.
+    released: HashSet<String>,
     terminal_id: Option<egui::Id>,
-    attached_at: Option<Instant>,
+    /// When each session was last attached, to try again at most once a second.
+    attached_at: HashMap<String, Instant>,
     refreshed: Instant,
     previewed: Instant,
     done_tx: Sender<Result<String, String>>,
@@ -229,9 +235,11 @@ impl BrasaApp {
             scroll_to_hit: false,
             focus_search: false,
             list_hidden: false,
-            terminal: None,
+            terminals: HashMap::new(),
+            on_screen: None,
+            released: HashSet::new(),
             terminal_id: None,
-            attached_at: None,
+            attached_at: HashMap::new(),
             refreshed: now,
             previewed: now,
             done_tx,
@@ -252,12 +260,21 @@ impl BrasaApp {
 
     /// The sessions the list shows: those that match the text filter and the state picked in the top bar, in
     /// the list's order.
+    /// The list as shown: the selected session stays in it even when it left the state filtered by
+    /// (opening it makes it "in use").
     fn shown(&self) -> Vec<&Session> {
+        self.listed(self.selected.as_deref())
+    }
+
+    fn listed(&self, keep: Option<&str>) -> Vec<&Session> {
         let f = self.filter.to_lowercase();
         self.list_order
             .iter()
             .filter_map(|n| self.sessions.iter().find(|s| &s.name == n))
-            .filter(|s| logic::matches(s, &f) && self.show.includes(s, self.waits(&s.name)))
+            .filter(|s| {
+                logic::matches(s, &f)
+                    && (keep == Some(s.name.as_str()) || self.show.includes(s, self.waits(&s.name)))
+            })
             .collect()
     }
 
@@ -268,7 +285,7 @@ impl BrasaApp {
 
     /// The selection moves to a listed session when the one selected is not listed any more.
     fn reselect(&mut self) {
-        let keep = logic::keep_selection(&self.shown(), self.selected.as_deref());
+        let keep = logic::keep_selection(&self.listed(None), self.selected.as_deref());
         if keep != self.selected {
             self.selected = keep;
             self.load_preview();
@@ -295,6 +312,11 @@ impl BrasaApp {
         for s in &self.sessions {
             let Some(now_seen) = seen.get(&s.name) else {
                 continue;
+            };
+            let rang = self.terminals.get(&s.name).is_some_and(|t| t.take_rang());
+            let now_seen = &Seen {
+                bell: now_seen.bell || rang,
+                ..now_seen.clone()
             };
             let t = attention::step(
                 tracks.remove(&s.name),
@@ -346,6 +368,7 @@ impl BrasaApp {
 
     fn refresh(&mut self) {
         self.sessions = self.engine.sessions();
+        self.sync_terminals();
         self.last_save = self.engine.last_save();
         self.watch();
         self.selected = logic::keep_selection(&self.shown(), self.selected.as_deref());
@@ -353,40 +376,89 @@ impl BrasaApp {
         self.load_preview();
     }
 
-    /// The terminal, while it shows the selected session.
+    /// The selected session's terminal, while it runs.
     fn live(&mut self) -> Option<&mut Terminal> {
-        let selected = self.selected.as_deref();
-        self.terminal
-            .as_mut()
-            .filter(|t| !t.exited() && Some(t.session()) == selected)
+        let selected = self.selected.as_deref()?;
+        self.terminals.get_mut(selected).filter(|t| !t.exited())
     }
 
-    /// Keeps the terminal on the selected session: the same client moves (switch-client), and a new
-    /// one opens when there is none or tmux attach ended (the session was killed or detached).
+    /// Follows the clients tmux moved (a rename, or a switch from inside a terminal) and lets go of
+    /// the sessions that are gone.
+    fn sync_terminals(&mut self) {
+        let sessions_of = match self.terminals.values().find(|t| !t.exited()) {
+            Some(t) => t.client_sessions(),
+            None => HashMap::new(),
+        };
+        let moved: Vec<(String, String)> = self
+            .terminals
+            .iter()
+            .filter_map(|(name, t)| {
+                let now = sessions_of.get(&t.pid())?;
+                (now != name).then(|| (name.clone(), now.clone()))
+            })
+            .collect();
+        for (old, new) in moved {
+            let Some(mut t) = self.terminals.remove(&old) else {
+                continue;
+            };
+            let followed = self.on_screen.as_deref() == Some(old.as_str());
+            if followed {
+                self.selected = Some(new.clone());
+                self.on_screen = Some(new.clone());
+            } else if self.terminals.contains_key(&new) {
+                continue; // that session has its client already
+            }
+            t.moved_to(new.clone());
+            self.released.remove(&new);
+            self.terminals.insert(new, t);
+        }
+        let sessions = &self.sessions;
+        let exists = |name: &String| sessions.iter().any(|s| &s.name == name);
+        self.terminals.retain(|name, _| exists(name));
+        self.released.retain(exists);
+    }
+
+    /// Shows the selected session's terminal, opening one the first time. The others stay attached, so
+    /// their sessions stay "in use"; one whose tmux attach ended (detached) is not opened again.
     fn follow_selection(&mut self, ctx: &egui::Context) {
+        let ended: Vec<String> = self
+            .terminals
+            .iter()
+            .filter(|(_, t)| t.exited())
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in ended {
+            self.terminals.remove(&name);
+            self.released.insert(name);
+        }
+        if self.on_screen != self.selected {
+            if let Some(t) = self
+                .on_screen
+                .as_ref()
+                .and_then(|n| self.terminals.get_mut(n))
+            {
+                let _ = t.search(&Search::Stop);
+                t.hide();
+            }
+            self.search.clear();
+            self.on_screen = self.selected.clone();
+        }
         let Some(name) = self.selected.clone() else {
-            self.terminal = None;
             return;
         };
-        if let Some(t) = self.terminal.as_mut().filter(|t| !t.exited()) {
-            if t.session() != name {
-                let _ = t.search(&Search::Stop);
-                self.search.clear();
-                if t.switch(&name).is_err() {
-                    self.terminal = None;
-                }
-            }
+        if let Some(t) = self.terminals.get_mut(&name) {
+            t.unhide();
             return;
         }
-        if self
-            .attached_at
-            .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+        let tried = self.attached_at.get(&name);
+        if self.released.contains(&name)
+            || tried.is_some_and(|at| at.elapsed() < Duration::from_secs(1))
         {
             return;
         }
-        self.attached_at = Some(Instant::now());
-        self.terminal = self.engine.terminal(&name, ctx);
-        if self.terminal.is_some() {
+        self.attached_at.insert(name.clone(), Instant::now());
+        if let Some(t) = self.engine.terminal(&name, ctx) {
+            self.terminals.insert(name, t);
             self.refresh();
         }
     }
@@ -404,6 +476,10 @@ impl BrasaApp {
     }
 
     fn select(&mut self, name: Option<String>) {
+        // Choosing a session, even the selected one, opens it again after a detach.
+        if let Some(n) = &name {
+            self.released.remove(n);
+        }
         if name.is_none() || name == self.selected {
             return;
         }
@@ -537,20 +613,18 @@ impl BrasaApp {
         }
     }
 
-    /// Whether a terminal other than the window's own shows S: what "detach" is for. The window's client
-    /// counts as in use, as in "tm ls", but detaching it would only make the window attach again.
-    fn open_elsewhere(&self, s: &Session) -> bool {
-        let here = self
-            .terminal
-            .as_ref()
-            .is_some_and(|t| !t.exited() && t.session() == s.name);
-        s.clients > u32::from(here)
-    }
-
+    /// Ends every client of the selected session, the window's included: it is free until chosen again.
     fn detach(&mut self, ctx: &egui::Context) {
-        if self.current().is_some_and(|s| self.open_elsewhere(s)) {
-            self.on_current(Action::Detach, ctx);
-        }
+        let Some(name) = self
+            .current()
+            .filter(|s| s.attached())
+            .map(|s| s.name.clone())
+        else {
+            return;
+        };
+        self.terminals.remove(&name);
+        self.released.insert(name);
+        self.on_current(Action::Detach, ctx);
     }
 
     // --- drawing ------------------------------------------------------------------------------
@@ -768,9 +842,9 @@ impl BrasaApp {
     /// File, Edit, Session, View, Help: every item is something a button or a key already does.
     fn menu_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let t = self.t();
-        let (has_session, elsewhere) = (
+        let (has_session, in_use) = (
             self.current().is_some(),
-            self.current().is_some_and(|s| self.open_elsewhere(s)),
+            self.current().is_some_and(|s| s.attached()),
         );
         let selection = self.live().is_some_and(|t| t.selection_text().is_some());
         let terminal = self.live().is_some();
@@ -814,7 +888,7 @@ impl BrasaApp {
                 }
             });
             ui.menu_button(t.menu_session, |ui| {
-                if let Some(choice) = session_items(ui, t, has_session, elsewhere) {
+                if let Some(choice) = session_items(ui, t, has_session, in_use) {
                     self.session_choice(choice, ctx);
                 }
             });
@@ -976,7 +1050,7 @@ impl BrasaApp {
                         clicked = Some(s.name.clone());
                     }
                     row.context_menu(|ui| {
-                        if let Some(choice) = session_items(ui, t, true, self.open_elsewhere(s)) {
+                        if let Some(choice) = session_items(ui, t, true, s.attached()) {
                             chosen = Some((s.name.clone(), choice));
                         }
                     });
@@ -1017,7 +1091,7 @@ impl BrasaApp {
                     self.ask_kill();
                 }
                 if ui
-                    .add_enabled(self.open_elsewhere(&s), egui::Button::new(t.detach))
+                    .add_enabled(s.attached(), egui::Button::new(t.detach))
                     .clicked()
                 {
                     self.detach(ctx);
@@ -1281,10 +1355,11 @@ impl BrasaApp {
             .map(|s| format!("{}\n", s.name))
             .collect();
         // With a terminal, also what it shows, once it shows something (up to 10 s).
-        if self.terminal.is_some() {
+        if !self.terminals.is_empty() {
             let waited = self
                 .attached_at
-                .is_some_and(|at| at.elapsed() > Duration::from_secs(10));
+                .values()
+                .any(|at| at.elapsed() > Duration::from_secs(10));
             let screen = self.live().map(|t| t.text()).unwrap_or_default();
             if screen.trim().is_empty() && !waited {
                 return;
@@ -1329,11 +1404,20 @@ mod tests {
         now: Mutex<u64>,
         /// The desktop notifications shown: (title, body).
         notices: Mutex<Vec<(String, String)>>,
+        /// A tmux server of the test: the window's terminals attach to it and it counts the clients.
+        server: Mutex<Option<Vec<(String, String)>>>,
     }
 
     impl Engine for Fake {
         fn sessions(&self) -> Vec<Session> {
-            self.sessions.clone()
+            let mut sessions = self.sessions.clone();
+            if let Some(env) = self.server.lock().unwrap().as_ref() {
+                let clients = clients(env);
+                for s in &mut sessions {
+                    s.clients = clients.iter().filter(|c| **c == s.name).count() as u32;
+                }
+            }
+            sessions
         }
         fn preview(&self, name: &str) -> String {
             format!("screen of {name}")
@@ -1356,8 +1440,9 @@ mod tests {
                 .unwrap()
                 .push((title.into(), body.into()));
         }
-        fn terminal(&self, _: &str, _: &egui::Context) -> Option<Terminal> {
-            None
+        fn terminal(&self, session: &str, _: &egui::Context) -> Option<Terminal> {
+            let server = self.server.lock().unwrap();
+            Terminal::attach(session, server.as_ref()?, (80, 24), None).ok()
         }
         fn run(&self, args: &[String]) -> Result<String, String> {
             self.calls.lock().unwrap().push(args.to_vec());
@@ -1394,6 +1479,7 @@ mod tests {
             windows: Mutex::new(HashMap::new()),
             now: Mutex::new(1000),
             notices: Mutex::new(Vec::new()),
+            server: Default::default(),
         })
     }
 
@@ -2063,23 +2149,142 @@ mod tests {
         assert!(calls(&f).is_empty());
     }
 
-    // The window's own client is a client like any other for the state ("tm ls" says in use), but
-    // detaching it is pointless: the window would attach again at once.
-    #[test]
-    fn the_session_the_window_shows_is_in_use_and_has_nothing_to_detach() {
-        let server = crate::terminal::tests::Server::new("own-client");
+    /// The session of each client of the test's tmux server, sorted.
+    fn clients(env: &[(String, String)]) -> Vec<String> {
+        let out = std::process::Command::new("tmux")
+            .args(["list-clients", "-F", "#{session_name}"])
+            .envs(env.iter().cloned())
+            .env_remove("TMUX")
+            .output()
+            .unwrap();
+        let mut names: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(Into::into)
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The window on a real tmux server with the sessions "api" (selected) and "book".
+    fn attached(
+        test: &str,
+    ) -> (
+        crate::terminal::tests::Server,
+        Arc<Fake>,
+        Harness<'static, BrasaApp>,
+    ) {
+        let server = crate::terminal::tests::Server::new(test);
         server.session("api", "hello");
-        // tmux counts one client on "api": the window's.
+        server.session("book", "hello");
         let f = fake(&["api", "book"]);
-        let mut h = english("own-client", f.clone());
-        h.state_mut().terminal =
-            Some(Terminal::attach("api", &server.env, (80, 24), None).unwrap());
+        *f.server.lock().unwrap() = Some(server.env.clone());
+        let mut h = english(test, f.clone());
+        settle(&mut h, &server, &["api"]);
+        (server, f, h)
+    }
+
+    /// Frames and refreshes until the server's clients are on WANT (up to 5 s).
+    fn settle(
+        h: &mut Harness<'static, BrasaApp>,
+        server: &crate::terminal::tests::Server,
+        want: &[&str],
+    ) {
+        let start = std::time::Instant::now();
+        loop {
+            h.run_steps(2);
+            h.state_mut().refresh();
+            let now = clients(&server.env);
+            if now == want {
+                h.run_steps(2);
+                return;
+            }
+            assert!(
+                start.elapsed().as_secs() < 5,
+                "clients {now:?}, want {want:?}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Time for the window to attach again, if it wrongly wants to.
+    fn wait(h: &mut Harness<'static, BrasaApp>) {
+        std::thread::sleep(Duration::from_millis(1200));
+        h.run_steps(2);
         h.state_mut().refresh();
+        std::thread::sleep(Duration::from_millis(300));
         h.run_steps(2);
+    }
+
+    #[test]
+    fn choosing_another_session_keeps_the_previous_one_in_use() {
+        let (server, _, mut h) = attached("tabs");
         h.get_by_label("1 in use");
+        click(&mut h, "book");
+        settle(&mut h, &server, &["api", "book"]);
+        h.get_by_label("2 in use");
+    }
+
+    #[test]
+    fn detach_frees_the_session_until_it_is_chosen_again() {
+        let (server, f, mut h) = attached("tabs-detach");
         h.get_by_label("Detach").click();
-        h.run_steps(2);
-        assert!(calls(&f).is_empty(), "only the window shows it");
+        h.run();
+        settle(&mut h, &server, &[]);
+        wait(&mut h);
+        assert!(clients(&server.env).is_empty(), "no attach on its own");
+        assert_eq!(calls(&f), [["detach", "api"]]);
+        click(&mut h, "book");
+        settle(&mut h, &server, &["book"]);
+        click(&mut h, "api");
+        settle(&mut h, &server, &["api", "book"]);
+    }
+
+    // Ctrl+b d inside the window is a detach too.
+    #[test]
+    fn a_detach_from_inside_the_terminal_is_not_undone() {
+        let (server, _, mut h) = attached("tabs-inside");
+        server.tmux(&["detach-client", "-s", "=api"]);
+        settle(&mut h, &server, &[]);
+        wait(&mut h);
+        assert!(clients(&server.env).is_empty(), "no attach on its own");
+    }
+
+    #[test]
+    fn the_selection_follows_a_client_moved_from_inside_the_terminal() {
+        let (server, _, mut h) = attached("tabs-moved");
+        server.tmux(&["switch-client", "-t", "=book"]);
+        settle(&mut h, &server, &["book"]);
+        assert_eq!(h.state().selected.as_deref(), Some("book"));
+    }
+
+    // tmux keeps no bell flag for a session with a client: the window hears it itself.
+    #[test]
+    fn a_bell_in_a_session_off_the_screen_flags_it() {
+        let (server, f, mut h) = attached("tabs-bell");
+        see(&f, "api", 100, false);
+        see(&f, "book", 100, false);
+        click(&mut h, "book");
+        settle(&mut h, &server, &["api", "book"]);
+        server.tmux(&["send-keys", "-t", "=api:", "printf '\\a'", "Enter"]);
+        let start = std::time::Instant::now();
+        while h.state().tracks["api"].attention.is_none() {
+            assert!(start.elapsed().as_secs() < 5, "the bell was lost");
+            std::thread::sleep(Duration::from_millis(50));
+            h.run_steps(1);
+            h.state_mut().refresh();
+        }
+    }
+
+    // Opening makes it "in use", which the "free" list leaves out: without keeping the selected one
+    // listed, the selection would jump on and open every session in turn.
+    #[test]
+    fn a_session_opened_from_the_free_list_stays_there_while_selected() {
+        let (server, _, mut h) = attached("tabs-free");
+        click(&mut h, "1 free");
+        settle(&mut h, &server, &["api", "book"]);
+        wait(&mut h);
+        assert_eq!(h.state().selected.as_deref(), Some("book"));
+        assert_eq!(listed(&h), ["book"]);
     }
 
     #[test]
