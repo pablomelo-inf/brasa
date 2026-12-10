@@ -627,12 +627,17 @@ cmd_completion() {
 #    of the previous save, so one bad save does not lose it.
 # 3. A claude that died before the save (shutdown kills it first; ps shows "[claude] <defunct>") is still a
 #    claude pane: it gets the previous save's command back, or a plain claude.
+# 4. The date of "last" is renewed on every save (below), so the window's "last save" is when a save last ran.
 save_hook() {
   local file=${1:-} prev line s w p pane_pid pid id dir old key i c had_resume
   local -A pids=() prev_dirs=() prev_cmds=()
   local -a f words rest
   [ -f "$file" ] || return 0
   prev=$(dirname "$file")/last
+  # 4. resurrect drops a save equal to the last one and leaves "last" alone, so its date would say when the sessions
+  #    last changed, not when they were last saved ("last save 3 h ago" right after a save). Every save passes here,
+  #    before that comparison: renew the date of the file "last" points to (a save that differs becomes "last" anyway).
+  [ -f "$prev" ] && ! [ "$prev" -ef "$file" ] && touch "$prev" 2>/dev/null
   local claude_dir=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
   # Spaces, not tabs (tmux 3.2 without a UTF-8 locale prints tabs as "_"); the name goes last, it may have spaces.
   while read -r w p pane_pid s; do pids["$s"$'\t'"$w"$'\t'"$p"]=$pane_pid
