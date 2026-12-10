@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- brasa: the name is written Brasa, with a capital, wherever it is shown to the person: the window title and header, the assistant, the About box, the menu entry (`Name=` of the desktop file) and the notifications. The command, the package, the icon, the window class and the folders stay `brasa`.
+
 ## 3.4.2
 
 - Fix: "last save" in the window (and the date of the save `tm` reports) now says when a save last ran. tmux-resurrect drops a save equal to the previous one and leaves `last` alone, so after saving unchanged sessions it kept saying "3 h ago"; the save hook now renews the date of the file `last` points to. Update `~/.local/bin/tm` (`tm update` or reinstall) for the tmux hook to pick it up.

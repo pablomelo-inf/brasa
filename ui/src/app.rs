@@ -304,7 +304,7 @@ impl BrasaApp {
                 [(name, reason)] => format!("{name}: {}", reason_text(t, *reason)),
                 many => t.count(many.len(), t.need_attention_one, t.need_attention_many),
             };
-            self.engine.notify("brasa", &body);
+            self.engine.notify("Brasa", &body);
         }
         self.reorder();
     }
@@ -550,9 +550,9 @@ impl BrasaApp {
         if waiting != self.titled {
             self.titled = waiting;
             let title = if waiting > 0 {
-                format!("({waiting}) brasa")
+                format!("({waiting}) Brasa")
             } else {
-                "brasa".to_string()
+                "Brasa".to_string()
             };
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         }
@@ -855,7 +855,7 @@ impl BrasaApp {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             logo(ui, 34.0, t.logo);
-            ui.label(RichText::new("brasa").strong().size(18.0));
+            ui.label(RichText::new("Brasa").strong().size(18.0));
             ui.add_space(12.0);
             let c = logic::counts(&self.sessions);
             ui.label(
@@ -1190,7 +1190,7 @@ impl BrasaApp {
                     ui.horizontal(|ui| {
                         logo(ui, 48.0, t.logo);
                         ui.vertical(|ui| {
-                            ui.heading(format!("brasa {}", env!("CARGO_PKG_VERSION")));
+                            ui.heading(format!("Brasa {}", env!("CARGO_PKG_VERSION")));
                             ui.label(RichText::new(t.about_text).color(color::MUTED));
                         });
                     });
@@ -1368,7 +1368,7 @@ fn assistant_page(ui: &mut egui::Ui, a: &mut Assistant, lang: &mut Lang) -> Wiz 
     let mut act = Wiz::Stay;
     ui.horizontal(|ui| {
         logo(ui, 40.0, t.logo);
-        ui.label(RichText::new("brasa").strong().size(24.0));
+        ui.label(RichText::new("Brasa").strong().size(24.0));
     });
     ui.add_space(20.0);
     match a.page {
@@ -1899,6 +1899,13 @@ mod tests {
     }
 
     #[test]
+    fn the_name_in_the_window_starts_with_a_capital() {
+        let (_, h) = watched("capital-name");
+        h.get_by_label("Brasa");
+        assert!(h.query_by_label("brasa").is_none());
+    }
+
+    #[test]
     fn a_bell_comes_to_the_top_and_the_header_counts_them() {
         let (f, mut h) = watched("attention-bell");
         see(&f, "b", 1001, true);
@@ -1967,7 +1974,7 @@ mod tests {
         behind(&mut h);
         see(&f, "b", 1001, true);
         tick(&mut h, &f, 1002);
-        assert_eq!(notices(&f), [("brasa".to_string(), "b: bell".to_string())]);
+        assert_eq!(notices(&f), [("Brasa".to_string(), "b: bell".to_string())]);
         tick(&mut h, &f, 1004);
         assert_eq!(notices(&f).len(), 1, "once per wait");
     }
@@ -1990,7 +1997,7 @@ mod tests {
         tick(&mut h, &f, 1002);
         assert_eq!(
             notices(&f),
-            [("brasa".to_string(), "2 need attention".to_string())]
+            [("Brasa".to_string(), "2 need attention".to_string())]
         );
     }
 
@@ -2286,7 +2293,7 @@ mod tests {
         h.run();
         assert!(
             h.query_by_label(
-                "tm was not found. Install brasa with: make setup (in the repository folder)."
+                "tm was not found. Install Brasa with: make setup (in the repository folder)."
             )
             .is_some()
         );
@@ -2435,15 +2442,15 @@ mod tests {
     #[test]
     fn help_tells_what_brasa_is_and_its_version() {
         let mut h = english("about", fake(&["api"]));
-        menu(&mut h, "Help", "About brasa");
+        menu(&mut h, "Help", "About Brasa");
         assert!(
-            h.query_by_label(concat!("brasa ", env!("CARGO_PKG_VERSION")))
+            h.query_by_label(concat!("Brasa ", env!("CARGO_PKG_VERSION")))
                 .is_some()
         );
         h.get_by_label("OK").click();
         h.run();
         assert!(
-            h.query_by_label(concat!("brasa ", env!("CARGO_PKG_VERSION")))
+            h.query_by_label(concat!("Brasa ", env!("CARGO_PKG_VERSION")))
                 .is_none()
         );
     }
@@ -2465,15 +2472,15 @@ mod tests {
     #[test]
     fn the_logo_is_the_icon_not_a_dot() {
         let h = english("logo", fake(&["api"]));
-        assert!(h.query_by_label("brasa logo").is_some());
+        assert!(h.query_by_label("Brasa logo").is_some());
         let h = window(unconfigured(&["api"]), lang_file("logo-wiz", None), None);
-        assert!(h.query_by_label("brasa logo").is_some());
+        assert!(h.query_by_label("Brasa logo").is_some());
     }
 
     #[test]
     fn the_assistant_greets_a_machine_not_set_up() {
         let h = window(unconfigured(&["api"]), lang_file("wiz-greet", None), None);
-        assert!(h.query_by_label("Welcome to brasa").is_some());
+        assert!(h.query_by_label("Welcome to Brasa").is_some());
         // The language is picked on its first page, not in a dialog of its own.
         assert!(h.query_by_label("Choose the language").is_none());
     }
@@ -2481,7 +2488,7 @@ mod tests {
     #[test]
     fn no_assistant_once_set_up() {
         let h = english("wiz-none", fake(&["api"]));
-        assert!(h.query_by_label("Welcome to brasa").is_none());
+        assert!(h.query_by_label("Welcome to Brasa").is_none());
     }
 
     #[test]
@@ -2493,7 +2500,7 @@ mod tests {
         click(&mut h, "Set up");
         assert_eq!(calls(&f), [["conf"], ["plugins"], ["boot"]]);
         assert!(h.query_by_label("All set").is_some());
-        click(&mut h, "Open brasa");
+        click(&mut h, "Open Brasa");
         assert!(h.query_by_label("+ New").is_some());
         assert!(h.query_by_label("All set").is_none());
     }
@@ -2503,7 +2510,7 @@ mod tests {
         let f = unconfigured(&["api"]);
         let mut h = english("wiz-boot", f.clone());
         click(&mut h, "Next");
-        click(&mut h, "tmux settings from brasa");
+        click(&mut h, "tmux settings from Brasa");
         click(&mut h, "Set up");
         assert_eq!(calls(&f), [["link"]]);
     }

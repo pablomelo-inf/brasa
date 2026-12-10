@@ -271,7 +271,7 @@ q pt ui-install && [ -x "$ui_dest" ] && cmp -s "$ui_file" "$ui_dest" && ! leftov
   && ok "ui-install: downloads the pinned brasa into ~/.local/bin" || fail "ui-install: not installed right"
 [ ! -e "$HOME/.local/bin/brasa-ui" ] && ok "ui-install: removes the old terminal screen (brasa-ui)" || fail "ui-install: left brasa-ui"
 grep -qx "Exec=\"$WORK/pin/bin/tm\" ui" "$ui_desktop" 2>/dev/null && grep -qx 'Icon=brasa' "$ui_desktop" \
-  && grep -qx 'Type=Application' "$ui_desktop" && grep -qx 'Name=brasa' "$ui_desktop" \
+  && grep -qx 'Type=Application' "$ui_desktop" && grep -qx 'Name=Brasa' "$ui_desktop" \
   && grep -qx 'StartupWMClass=brasa' "$ui_desktop" \
   && ok "ui-install: adds brasa to the applications menu, opening through this tm" || fail "ui-install: menu entry ($(cat "$ui_desktop" 2>&1))"
 cmp -s "$REPO/ui/icons/brasa.svg" "$ui_icon" && ok "ui-install: installs the brasa icon" || fail "ui-install: icon missing"
