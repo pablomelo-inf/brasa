@@ -505,6 +505,14 @@ line() { grep -P "^pane\t$1\t" "$WORK/saves/new.txt"; }
 diff <(grep -v '^pane' "$WORK/saves/orig.txt") <(grep -v '^pane' "$WORK/saves/new.txt") >/dev/null \
   && ok "save hook: window and state lines untouched" || fail "save hook: changed other lines"
 q tm _save-hook "$WORK/saves/missing.txt" && ok "save hook: a missing file is a no-op" || fail "save hook: failed on a missing file"
+# resurrect drops a save equal to the last one and leaves "last" alone: its date then says when the sessions
+# last CHANGED, not when the last save ran, and the window showed "last save 3 h ago" after a save. Every save
+# runs this hook (before that comparison), so the hook renews the date of what "last" points to.
+mkdir -p "$WORK/fresh"; cp "$WORK/saves/orig.txt" "$WORK/fresh/old.txt"; cp "$WORK/saves/orig.txt" "$WORK/fresh/new.txt"
+touch -d '3 hours ago' "$WORK/fresh/old.txt"; ln -sf old.txt "$WORK/fresh/last"
+q tm _save-hook "$WORK/fresh/new.txt"
+[ $(( $(date +%s) - $(stat -L -c %Y "$WORK/fresh/last") )) -lt 60 ] && [ "$(readlink "$WORK/fresh/last")" = old.txt ] \
+  && ok "save hook: renews the date of the last save (a save equal to it is dropped)" || fail "save hook: last is $(( $(date +%s) - $(stat -L -c %Y "$WORK/fresh/last") ))s old"
 kill_tmux
 : > "$WORK/claude.log"; rm -rf "$HOME/.claude"
 
