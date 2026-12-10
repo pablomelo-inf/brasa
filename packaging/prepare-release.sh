@@ -3,7 +3,7 @@
 # Cargo.lock, and the "## Unreleased" section of CHANGELOG.md renamed to "## VERSION" (a new empty
 # Unreleased opens above it). These are exactly the three things release.yml checks against the tag.
 # The release workflow runs it: packaging/prepare-release.sh auto|patch|minor|major|x.y.z (a keyword works out the
-# next version from TM_VERSION; auto picks the keyword from Unreleased: BREAKING major, "### Added" minor, else patch). It can also be run by hand to see what a release would change.
+# next version from TM_VERSION; auto picks the keyword from Unreleased: an item starting with BREAKING major, "### Added" minor, else patch). It can also be run by hand to see what a release would change.
 # The pinned window (UI_VERSION and hashes) is NOT touched: the workflow pins it once the release is built.
 # RELEASE_ROOT points the script at another tree (the tests use it); by default it is this repository.
 set -euo pipefail
@@ -12,12 +12,12 @@ v=${1:-}
 current=$(sed -n 's/^TM_VERSION=//p' "$ROOT/bin/tm")
 [[ $current =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "TM_VERSION not found in bin/tm." >&2; exit 1; }
 IFS=. read -r major minor patch <<<"$current"
-# "auto": what is in Unreleased decides. BREAKING anywhere is a major, an "### Added" section a minor, the rest a patch.
+# "auto": what is in Unreleased decides. an item that starts with BREAKING is a major, an "### Added" section a minor, the rest a patch.
 if [ "$v" = auto ]; then
   unreleased=$(awk '/^## Unreleased$/ { f = 1; next } /^## / { f = 0 } f' "$ROOT/CHANGELOG.md")
   v="patch"
   grep -qx '### Added' <<<"$unreleased" && v="minor"
-  grep -q 'BREAKING' <<<"$unreleased" && v="major"
+  grep -qE '^[-*] +\**BREAKING' <<<"$unreleased" && v="major"
   echo "auto: $v (from Unreleased in CHANGELOG.md)"
 fi
 case $v in
