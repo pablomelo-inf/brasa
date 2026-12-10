@@ -670,6 +670,25 @@ if [ "${RUN_NETWORK:-0}" = 1 ]; then
   kill_tmux
 fi
 
+# --- release workflow: the push of the pin to main needs the parent of the release commit ---
+# The publish job checks out the release commit and pushes the pin on top of it to main. A checkout of depth 1 has
+# no parent, so git cannot tell the push is a fast-forward and refuses it ("fetch first"): it did, in the first
+# real release. Depth 2 has the parent. This shows both and checks the workflow asks for 2.
+shp="$WORK/shallow"; rm -rf "$shp"; mkdir -p "$shp"
+( cd "$shp" && git init -q --bare remote.git && git clone -q remote.git w 2>/dev/null && cd w \
+  && git config user.email t@t && git config user.name t && echo 1 > f && git add f && git commit -qm base \
+  && git push -q origin HEAD:main && echo 2 > f && git commit -qam release && git push -q origin HEAD:refs/heads/release ) >/dev/null 2>&1
+shallow_push() { # shallow_push DEPTH: push a commit on top of "release" to main from a clone of that depth
+  local d="$shp/c$1"; rm -rf "$d"
+  git clone -q --depth "$1" --branch release "file://$shp/remote.git" "$d" 2>/dev/null || return 2
+  ( cd "$d" && git config user.email t@t && git config user.name t && echo 3 > f && git commit -qam pin \
+    && git push -q origin HEAD:refs/heads/main ) >/dev/null 2>&1
+}
+! shallow_push 1 && shallow_push 2 \
+  && ok "release push: depth 1 cannot push on top of the release commit, depth 2 can" || fail "release push: the shallow clone check changed"
+publish_depth=$(awk '/environment: apt-release/ { f = 1 } f && /actions\/checkout/ { c = 1 } c && /fetch-depth:/ { print $2; exit }' "$REPO/.github/workflows/release.yml")
+[ "$publish_depth" = 2 ] \
+  && ok "release workflow: the publish job checks out depth 2 (the parent of the release commit)" || fail "release workflow: the publish job checkout depth is '${publish_depth:-1}'"
 # --- release preparation (packaging/prepare-release.sh): the bump the release workflow then checks ---
 rel="$WORK/rel"; mkdir -p "$rel/bin" "$rel/ui"
 printf 'TM_VERSION=3.0.1\nUI_VERSION=3.0.0\n' > "$rel/bin/tm"
