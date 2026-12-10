@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 3.5.2
+
 ### Fixed
 
 - A full disk no longer loses the saved sessions: tmux-resurrect wrote an empty (or cut off) save and made it the last one anyway, so a restore brought nothing back. The save hook now keeps the last good save and says so in the tmux status line. It does not cover the text that was on the screen of each pane (`pane_contents.tar.gz`), which resurrect still overwrites: sessions, windows and folders come back, that text may not.
