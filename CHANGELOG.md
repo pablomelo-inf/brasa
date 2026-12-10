@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fix: "last save" in the window (and the date of the save `tm` reports) now says when a save last ran. tmux-resurrect drops a save equal to the previous one and leaves `last` alone, so after saving unchanged sessions it kept saying "3 h ago"; the save hook now renews the date of the file `last` points to. Update `~/.local/bin/tm` (`tm update` or reinstall) for the tmux hook to pick it up.
+
 ## 3.4.1
 
 - Release: the APT signing subkey's end is checked on every release: it stops if the subkey has expired and warns (`::warning::`) when fewer than 90 days are left, because the key users hold stops verifying that day and a renewed one only reaches them with a release. `docs/apt-key.md` explains how to renew and how to replace the subkey, and why the new key has to be published before the old one is dropped.
