@@ -3,7 +3,7 @@
 # Base images are pinned by digest (a tag can be moved to other content); Dependabot bumps them.
 ARG UBUNTU=24.04
 FROM ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb AS base-22.04
-FROM ubuntu:24.04@sha256:fe81560990fae86dc4743202b2cb4d3df98d0bcf949173cecef15ce1127ef852 AS base-24.04
+FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391 AS base-24.04
 # hadolint ignore=DL3006
 FROM base-${UBUNTU}
 
