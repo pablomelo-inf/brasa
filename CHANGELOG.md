@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- brasa: **Loose terminal** (the button next to "+ New", or `t`): your shell in the window, without tmux. It is listed with the sessions but is not one: it is not saved, `tm ls` does not show it, and it ends when the window closes (which asks first if a program is running in it). It has no history to scroll or search yet.
+
 ## 3.5.2
 
 ### Fixed

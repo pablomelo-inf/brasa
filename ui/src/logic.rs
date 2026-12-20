@@ -27,7 +27,7 @@ impl Show {
         match self {
             Show::All => true,
             Show::InUse => s.attached(),
-            Show::Free => !s.attached(),
+            Show::Free => !s.attached() && !s.loose,
             Show::Attention => waiting,
         }
     }
@@ -65,11 +65,12 @@ pub struct Counts {
 }
 
 pub fn counts(sessions: &[Session]) -> Counts {
+    let total = sessions.iter().filter(|s| !s.loose).count();
     let live = sessions.iter().filter(|s| s.attached()).count();
     Counts {
-        total: sessions.len(),
+        total,
         live,
-        free: sessions.len() - live,
+        free: total - live,
     }
 }
 
@@ -138,6 +139,7 @@ mod tests {
             clients: attached as u32,
             window: "bash".into(),
             path: path.into(),
+            loose: false,
         }
     }
 
