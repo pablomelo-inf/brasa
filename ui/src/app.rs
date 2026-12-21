@@ -89,6 +89,10 @@ enum Dialog {
         to: String,
     },
     Kill(String),
+    /// A loose terminal with a program running.
+    CloseLoose(String),
+    /// The window is closing while a loose terminal runs something.
+    Quit,
     About,
 }
 
@@ -98,6 +102,8 @@ pub(crate) enum Outcome {
     Close,
     Chose(Lang),
     Run(Action),
+    CloseLoose(String),
+    Quit,
 }
 
 struct Status {
@@ -152,6 +158,10 @@ pub struct BrasaApp {
     /// Detached on purpose: not attached again until it is chosen again.
     released: HashSet<String>,
     terminal_id: Option<egui::Id>,
+    /// Loose terminals opened so far, to number the next one.
+    loose_opened: u32,
+    /// The person agreed to close the window with programs running in loose terminals.
+    quitting: bool,
     /// When each session was last attached, to try again at most once a second.
     attached_at: HashMap<String, Instant>,
     refreshed: Instant,
@@ -239,6 +249,8 @@ impl BrasaApp {
             on_screen: None,
             released: HashSet::new(),
             terminal_id: None,
+            loose_opened: 0,
+            quitting: false,
             attached_at: HashMap::new(),
             refreshed: now,
             previewed: now,
@@ -368,12 +380,75 @@ impl BrasaApp {
 
     fn refresh(&mut self) {
         self.sessions = self.engine.sessions();
+        self.sessions.extend(self.loose_rows());
         self.sync_terminals();
         self.last_save = self.engine.last_save();
         self.watch();
         self.selected = logic::keep_selection(&self.shown(), self.selected.as_deref());
         self.refreshed = Instant::now();
         self.load_preview();
+    }
+
+    /// The loose terminals still running, as rows of the list.
+    fn loose_rows(&self) -> Vec<Session> {
+        let mut loose: Vec<(&String, &Terminal)> = self
+            .terminals
+            .iter()
+            .filter(|(_, t)| t.is_loose() && !t.exited())
+            .collect();
+        // In the order they were opened ("terminal:2" before "terminal:10"): the map has none.
+        loose.sort_by_key(|(name, _)| (name.len(), name.as_str()));
+        loose
+            .into_iter()
+            .map(|(name, t)| {
+                let folder = t.folder().map(|f| f.display().to_string());
+                Session {
+                    name: name.clone(),
+                    windows: 1,
+                    clients: 0,
+                    window: String::new(),
+                    path: crate::tmux::tilde(&folder.unwrap_or_default(), &self.opts.home),
+                    loose: true,
+                }
+            })
+            .collect()
+    }
+
+    /// A new terminal without tmux, selected and listed with the sessions.
+    fn open_loose(&mut self, ctx: &egui::Context) {
+        let Some(t) = self.engine.shell(ctx) else {
+            let text = self.t().loose_failed.to_string();
+            return self.say(text, true);
+        };
+        self.loose_opened += 1;
+        // tmux never has ":" in a session name, so this cannot be one of them.
+        let name = format!("terminal:{}", self.loose_opened);
+        self.terminals.insert(name.clone(), t);
+        // Nothing may hide the row just opened.
+        self.filter.clear();
+        self.show = logic::Show::All;
+        self.selected = Some(name);
+        self.refresh();
+    }
+
+    fn close_loose(&mut self, name: &str) {
+        self.terminals.remove(name);
+        self.refresh();
+    }
+
+    fn busy_loose(&self) -> bool {
+        self.terminals
+            .values()
+            .any(|t| t.is_loose() && !t.exited() && t.busy())
+    }
+
+    /// Closing the window ends the loose terminals: with a program running in one, it asks first.
+    fn confirm_quit(&mut self, ctx: &egui::Context) {
+        let asked = ctx.input(|i| i.viewport().close_requested());
+        if asked && !self.quitting && self.busy_loose() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.open_dialog(Dialog::Quit);
+        }
     }
 
     /// The selected session's terminal, while it runs.
@@ -385,13 +460,16 @@ impl BrasaApp {
     /// Follows the clients tmux moved (a rename, or a switch from inside a terminal) and lets go of
     /// the sessions that are gone.
     fn sync_terminals(&mut self) {
-        let sessions_of = match self.terminals.values().find(|t| !t.exited()) {
+        let tmux_client = |t: &&Terminal| !t.exited() && !t.is_loose();
+        let sessions_of = match self.terminals.values().find(tmux_client) {
             Some(t) => t.client_sessions(),
             None => HashMap::new(),
         };
         let moved: Vec<(String, String)> = self
             .terminals
             .iter()
+            // A loose terminal stays loose, even with a tmux client typed into its shell's place.
+            .filter(|(_, t)| !t.is_loose())
             .filter_map(|(name, t)| {
                 let now = sessions_of.get(&t.pid())?;
                 (now != name).then(|| (name.clone(), now.clone()))
@@ -427,9 +505,18 @@ impl BrasaApp {
             .filter(|(_, t)| t.exited())
             .map(|(name, _)| name.clone())
             .collect();
+        let mut gone = false;
         for name in ended {
-            self.terminals.remove(&name);
-            self.released.insert(name);
+            match self.terminals.remove(&name) {
+                // Its shell ended: the row goes with it.
+                Some(t) if t.is_loose() => gone = true,
+                _ => {
+                    self.released.insert(name);
+                }
+            }
+        }
+        if gone {
+            self.refresh();
         }
         if self.on_screen != self.selected {
             if let Some(t) = self
@@ -488,7 +575,7 @@ impl BrasaApp {
         }
         self.selected = name;
         self.load_preview();
-        if let Some(s) = self.current().filter(|s| s.path == "~") {
+        if let Some(s) = self.current().filter(|s| s.path == "~" && !s.loose) {
             let warn = fill(self.t().home_warn, &s.name);
             self.say(warn, false);
         }
@@ -585,7 +672,7 @@ impl BrasaApp {
     }
 
     fn ask_rename(&mut self) {
-        if let Some(s) = self.current() {
+        if let Some(s) = self.current().filter(|s| !s.loose) {
             let d = Dialog::Rename {
                 old: s.name.clone(),
                 to: s.name.clone(),
@@ -595,9 +682,16 @@ impl BrasaApp {
     }
 
     fn ask_kill(&mut self) {
-        if let Some(s) = self.current() {
-            let d = Dialog::Kill(s.name.clone());
-            self.open_dialog(d);
+        let Some(s) = self.current() else {
+            return;
+        };
+        let name = s.name.clone();
+        if !s.loose {
+            self.open_dialog(Dialog::Kill(name));
+        } else if self.terminals.get(&name).is_some_and(Terminal::busy) {
+            self.open_dialog(Dialog::CloseLoose(name));
+        } else {
+            self.close_loose(&name);
         }
     }
 
@@ -608,7 +702,7 @@ impl BrasaApp {
 
     /// The selected session's action, if one is selected (and, for detach, in use).
     fn on_current(&mut self, make: fn(String) -> Action, ctx: &egui::Context) {
-        if let Some(name) = self.selected.clone() {
+        if let Some(name) = self.current().filter(|s| !s.loose).map(|s| s.name.clone()) {
             self.run(make(name), ctx);
         }
     }
@@ -676,6 +770,7 @@ impl BrasaApp {
             }
             ctx.request_repaint_after(PREVIEW);
         }
+        self.confirm_quit(&ctx);
         self.keys(&ctx);
         self.follow_selection(&ctx);
 
@@ -709,6 +804,11 @@ impl BrasaApp {
                 Outcome::Close => {}
                 Outcome::Chose(l) => self.choose_language(l),
                 Outcome::Run(action) => self.run(action, &ctx),
+                Outcome::CloseLoose(name) => self.close_loose(&name),
+                Outcome::Quit => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
             }
         }
         // Only the frame a dialog opens focuses its field; later frames leave the keyboard where it is.
@@ -823,6 +923,8 @@ impl BrasaApp {
             self.on_current(Action::Open, ctx);
         } else if pressed(Key::N) {
             self.ask_new();
+        } else if pressed(Key::T) {
+            self.open_loose(ctx);
         } else if pressed(Key::R) {
             self.ask_rename();
         } else if pressed(Key::Delete) || pressed(Key::X) {
@@ -834,7 +936,7 @@ impl BrasaApp {
         } else if pressed(Key::Slash) {
             self.list_hidden = false;
             self.focus_filter = true;
-        } else if pressed(Key::F) {
+        } else if pressed(Key::F) && !self.current().is_some_and(|s| s.loose) {
             self.focus_search = true;
         }
     }
@@ -846,12 +948,16 @@ impl BrasaApp {
             self.current().is_some(),
             self.current().is_some_and(|s| s.attached()),
         );
+        let loose = self.current().is_some_and(|s| s.loose);
         let selection = self.live().is_some_and(|t| t.selection_text().is_some());
         let terminal = self.live().is_some();
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button(t.menu_file, |ui| {
                 if item(ui, t.m_new, "N", true).clicked() {
                     self.ask_new();
+                }
+                if item(ui, t.m_loose, "T", true).clicked() {
+                    self.open_loose(ctx);
                 }
                 if item(ui, t.m_save, "S", true).clicked() {
                     self.run(Action::Save, ctx);
@@ -883,12 +989,12 @@ impl BrasaApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
                 }
                 ui.separator();
-                if item(ui, t.find_screen, "F", true).clicked() {
+                if item(ui, t.find_screen, "F", !loose).clicked() {
                     self.focus_search = true;
                 }
             });
             ui.menu_button(t.menu_session, |ui| {
-                if let Some(choice) = session_items(ui, t, has_session, in_use) {
+                if let Some(choice) = session_items(ui, t, has_session, in_use, loose) {
                     self.session_choice(choice, ctx);
                 }
             });
@@ -1014,9 +1120,14 @@ impl BrasaApp {
     fn session_list(&mut self, ui: &mut egui::Ui) {
         let t = self.t();
         ui.add_space(8.0);
-        if primary(ui, t.new).clicked() {
-            self.ask_new();
-        }
+        ui.horizontal(|ui| {
+            if primary(ui, t.new).clicked() {
+                self.ask_new();
+            }
+            if ui.button(t.loose).clicked() {
+                self.open_loose(&ui.ctx().clone());
+            }
+        });
         ui.add_space(6.0);
         let focus = std::mem::take(&mut self.focus_filter);
         if field(ui, t.filter, &mut self.filter, focus, f32::INFINITY).changed() {
@@ -1050,7 +1161,7 @@ impl BrasaApp {
                         clicked = Some(s.name.clone());
                     }
                     row.context_menu(|ui| {
-                        if let Some(choice) = session_items(ui, t, true, s.attached()) {
+                        if let Some(choice) = session_items(ui, t, true, s.attached(), s.loose) {
                             chosen = Some((s.name.clone(), choice));
                         }
                     });
@@ -1074,21 +1185,26 @@ impl BrasaApp {
         ui.horizontal_wrapped(|ui| {
             ui.vertical(|ui| {
                 ui.heading(RichText::new(&s.name).strong());
-                let state = if s.attached() { t.in_use } else { t.free };
-                let windows = t.count(s.windows as usize, t.windows_one, t.windows_many);
-                let info = format!(
-                    "{} · {windows} · {} · {state}",
-                    s.path,
-                    fill(t.active, &s.window)
-                );
+                let info = if s.loose {
+                    format!("{} · {}", s.path, t.loose_info)
+                } else {
+                    let state = if s.attached() { t.in_use } else { t.free };
+                    let windows = t.count(s.windows as usize, t.windows_one, t.windows_many);
+                    let active = fill(t.active, &s.window);
+                    format!("{} · {windows} · {active} · {state}", s.path)
+                };
                 ui.label(RichText::new(info).color(color::MUTED).small());
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let kill = if s.loose { t.loose_close } else { t.kill };
                 if ui
-                    .button(RichText::new(t.kill).color(color::DANGER))
+                    .button(RichText::new(kill).color(color::DANGER))
                     .clicked()
                 {
                     self.ask_kill();
+                }
+                if s.loose {
+                    return;
                 }
                 if ui
                     .add_enabled(s.attached(), egui::Button::new(t.detach))
@@ -1109,7 +1225,9 @@ impl BrasaApp {
         });
         ui.add_space(8.0);
         if self.live().is_some() {
-            self.search_bar(ui, None);
+            if !s.loose {
+                self.search_bar(ui, None);
+            }
             let label = self.t().terminal;
             let mut id = None;
             if let Some(term) = self.live() {
@@ -1316,19 +1434,21 @@ impl BrasaApp {
                     ui.heading(fill(t.kill_title, &name));
                     ui.label(RichText::new(t.kill_text).color(color::MUTED));
                     ui.add_space(8.0);
-                    let mut out = Outcome::Keep;
-                    ui.horizontal(|ui| {
-                        let kill =
-                            egui::Button::new(RichText::new(t.kill_ok).color(Color32::WHITE))
-                                .fill(color::DANGER);
-                        if ui.add(kill).clicked() {
-                            out = Outcome::Run(Action::Kill(name.clone()));
-                        }
-                        if ui.button(t.cancel).clicked() {
-                            out = Outcome::Close;
-                        }
+                    return danger(ui, t, t.kill_ok, || {
+                        Outcome::Run(Action::Kill(name.clone()))
                     });
-                    return out;
+                }
+                Dialog::CloseLoose(name) => {
+                    ui.heading(fill(t.loose_title, name.as_str()));
+                    ui.label(RichText::new(t.loose_text).color(color::MUTED));
+                    ui.add_space(8.0);
+                    return danger(ui, t, t.loose_ok, || Outcome::CloseLoose(name.clone()));
+                }
+                Dialog::Quit => {
+                    ui.heading(t.quit_title);
+                    ui.label(RichText::new(t.quit_text).color(color::MUTED));
+                    ui.add_space(8.0);
+                    return danger(ui, t, t.quit_ok, || Outcome::Quit);
                 }
             }
             Outcome::Keep
@@ -1444,6 +1564,9 @@ mod tests {
             let server = self.server.lock().unwrap();
             Terminal::attach(session, server.as_ref()?, (80, 24), None).ok()
         }
+        fn shell(&self, _: &egui::Context) -> Option<Terminal> {
+            Terminal::shell("/bin/sh", "/tmp", &[], (80, 24), None).ok()
+        }
         fn run(&self, args: &[String]) -> Result<String, String> {
             self.calls.lock().unwrap().push(args.to_vec());
             if let Some((command, error)) = *self.fail_on.lock().unwrap()
@@ -1462,6 +1585,7 @@ mod tests {
             clients: attached as u32,
             window: "bash".into(),
             path: format!("~/{name}"),
+            loose: false,
         }
     }
 
@@ -2610,5 +2734,165 @@ mod tests {
         let out = dir.with_file_name("drawn");
         let _h = window(fake(&["api", "book"]), dir, Some(out.clone()));
         assert_eq!(std::fs::read_to_string(out).unwrap(), "api\nbook\n");
+    }
+
+    // --- loose terminals: a shell in the window, without tmux ----------------------------------
+
+    /// Waits for the shell of the selected loose terminal to have (or not have) a program running.
+    fn busy_is(h: &mut Harness<'static, BrasaApp>, want: bool) {
+        let start = Instant::now();
+        while h.state_mut().live().expect("a terminal").busy() != want {
+            assert!(start.elapsed() < Duration::from_secs(5), "busy != {want}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn loose(test: &str) -> (Arc<Fake>, Harness<'static, BrasaApp>) {
+        let (f, mut h) = watched(test);
+        click(&mut h, "Loose terminal");
+        (f, h)
+    }
+
+    fn start_program(h: &mut Harness<'static, BrasaApp>) {
+        h.state_mut().live().unwrap().send(b"sleep 30\n".to_vec());
+        busy_is(h, true);
+    }
+
+    #[test]
+    fn a_loose_terminal_is_listed_and_shown_but_is_not_a_session() {
+        let (f, mut h) = loose("loose-list");
+        assert_eq!(h.state().selected.as_deref(), Some("terminal:1"));
+        assert!(h.state_mut().live().is_some());
+        h.get_by_label("3 sessions");
+        h.get_by_label("2 free");
+        tick(&mut h, &f, 1002);
+        assert!(listed(&h).contains(&"terminal:1".to_string()));
+        click(&mut h, "Loose terminal");
+        assert_eq!(h.state().selected.as_deref(), Some("terminal:2"));
+        assert!(calls(&f).is_empty(), "tm has no part in it");
+    }
+
+    #[test]
+    fn what_needs_tmux_does_nothing_on_a_loose_terminal() {
+        let (f, mut h) = loose("loose-actions");
+        for key in [Key::Enter, Key::R, Key::D] {
+            h.key_press(key);
+            h.run();
+        }
+        assert!(h.state().dialog.is_none());
+        assert!(calls(&f).is_empty());
+    }
+
+    #[test]
+    fn a_tmux_attach_typed_in_a_loose_terminal_leaves_it_loose() {
+        let (server, _, mut h) = attached("loose-attach");
+        click(&mut h, "Loose terminal");
+        // exec: the tmux client takes the shell's own process.
+        let socket = &server.env[0];
+        let command = format!(
+            "exec env -u TMUX {}='{}' tmux attach -t =book\n",
+            socket.0, socket.1
+        );
+        h.state_mut().live().unwrap().send(command.into_bytes());
+        settle(&mut h, &server, &["api", "book"]);
+        assert!(listed(&h).contains(&"terminal:1".to_string()));
+        assert_eq!(h.state().selected.as_deref(), Some("terminal:1"));
+    }
+
+    #[test]
+    fn the_search_key_leaves_nothing_pending_on_a_loose_terminal() {
+        let (_, mut h) = loose("loose-find");
+        h.key_press(Key::F);
+        h.run();
+        assert!(!h.state().focus_search);
+    }
+
+    #[test]
+    fn loose_terminals_keep_the_order_they_were_opened_in() {
+        let (f, mut h) = loose("loose-order");
+        for _ in 0..11 {
+            h.state_mut().open_loose(&egui::Context::default());
+        }
+        let want: Vec<String> = (1..=12).map(|i| format!("terminal:{i}")).collect();
+        for now in [1002, 1004, 1006] {
+            *f.now.lock().unwrap() = now;
+            // The mouse away from the list: over it, the window holds the order still by itself.
+            h.state_mut().list_hovered = false;
+            h.state_mut().refresh();
+            let rows: Vec<String> = listed(&h)
+                .into_iter()
+                .filter(|n| n.starts_with("terminal:"))
+                .collect();
+            assert_eq!(rows, want);
+        }
+    }
+
+    #[test]
+    fn closing_an_idle_loose_terminal_does_not_ask() {
+        let (f, mut h) = loose("loose-close");
+        h.key_press(Key::Delete);
+        h.run();
+        assert!(h.state().dialog.is_none());
+        assert_eq!(listed(&h), ["a", "b", "c"]);
+        assert!(calls(&f).is_empty());
+    }
+
+    #[test]
+    fn closing_a_loose_terminal_with_a_program_running_asks_first() {
+        let (_, mut h) = loose("loose-busy");
+        start_program(&mut h);
+        h.key_press(Key::Delete);
+        h.run();
+        click(&mut h, "Cancel");
+        assert!(listed(&h).contains(&"terminal:1".to_string()));
+        h.key_press(Key::Delete);
+        h.run();
+        click(&mut h, "Close it");
+        assert_eq!(listed(&h), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_loose_terminal_whose_shell_ended_leaves_the_list() {
+        let (_, mut h) = loose("loose-exit");
+        h.state_mut().live().unwrap().send(b"exit\n".to_vec());
+        let start = Instant::now();
+        while listed(&h).contains(&"terminal:1".to_string()) {
+            assert!(start.elapsed() < Duration::from_secs(5), "still listed");
+            std::thread::sleep(Duration::from_millis(20));
+            h.run();
+        }
+        assert_eq!(h.state().selected.as_deref(), Some("a"));
+    }
+
+    fn ask_to_close_the_window(h: &mut Harness<'static, BrasaApp>) {
+        h.input_mut()
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .events
+            .push(egui::ViewportEvent::Close);
+        h.step();
+        h.input_mut()
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .events
+            .clear();
+        h.run();
+    }
+
+    #[test]
+    fn closing_the_window_asks_while_a_loose_terminal_runs_something() {
+        let (_, mut h) = loose("loose-quit");
+        ask_to_close_the_window(&mut h);
+        assert!(
+            h.state().dialog.is_none(),
+            "an idle shell is not asked about"
+        );
+        start_program(&mut h);
+        ask_to_close_the_window(&mut h);
+        h.get_by_label("Close the window");
+        click(&mut h, "Cancel");
+        assert!(h.state().dialog.is_none());
     }
 }

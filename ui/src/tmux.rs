@@ -19,6 +19,8 @@ pub struct Session {
     pub window: String,
     /// Active pane's folder, with $HOME shown as "~".
     pub path: String,
+    /// A shell of the window's own, without tmux: listed with the sessions, but not one of them.
+    pub loose: bool,
 }
 
 /// Fields are tab-separated and the name comes last, so a name with a tab in it still survives.
@@ -40,6 +42,7 @@ pub fn parse_sessions(out: &str, home: &str) -> Vec<Session> {
                 clients,
                 window,
                 path,
+                loose: false,
             })
         })
         .collect()
@@ -52,7 +55,7 @@ impl Session {
     }
 }
 
-fn tilde(path: &str, home: &str) -> String {
+pub(crate) fn tilde(path: &str, home: &str) -> String {
     if home.is_empty() {
         return path.to_string();
     }

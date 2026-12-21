@@ -480,6 +480,7 @@ mod tests {
             clients: 0,
             window: "w".to_string(),
             path: "~".to_string(),
+            loose: false,
         }
     }
 

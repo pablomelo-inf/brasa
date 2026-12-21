@@ -24,6 +24,8 @@ pub trait Engine: Send + Sync + 'static {
     fn configured(&self) -> bool;
     /// A live terminal on SESSION (tmux attach), redrawing CTX; none if it cannot open one.
     fn terminal(&self, session: &str, ctx: &egui::Context) -> Option<Terminal>;
+    /// A loose terminal: the user's shell in their home folder, redrawing CTX.
+    fn shell(&self, ctx: &egui::Context) -> Option<Terminal>;
     /// `tm ARGS`: its last line on success, its error otherwise.
     fn run(&self, args: &[String]) -> Result<String, String>;
 }
@@ -96,6 +98,12 @@ impl Engine for Tm {
     }
     fn terminal(&self, session: &str, ctx: &egui::Context) -> Option<Terminal> {
         Terminal::attach(session, &[], (80, 24), Some(ctx.clone())).ok()
+    }
+    fn shell(&self, ctx: &egui::Context) -> Option<Terminal> {
+        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        let shell = var("SHELL").unwrap_or_else(|| "/bin/bash".into());
+        let home = var("HOME").unwrap_or_else(|| "/".into());
+        Terminal::shell(&shell, &home, &[], (80, 24), Some(ctx.clone())).ok()
     }
     fn run(&self, args: &[String]) -> Result<String, String> {
         tmux::run_tm(args)
