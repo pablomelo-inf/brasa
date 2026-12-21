@@ -548,6 +548,11 @@ args_case 'claude --add-dir apps a.json --model opus' '--add-dir apps --continue
 args_case 'claude --mcp-config a.json lib' '--mcp-config a.json --continue'
 args_case 'claude --add-dir=apps lib' '--add-dir=apps --continue'
 args_case 'claude --model opus lib' '--model opus --continue'
+# --debug takes its filter only with "=", and -d is its short form.
+args_case 'claude --debug=mcp,startup --model opus' '--debug=mcp,startup --model opus --continue'
+args_case 'claude -d --model opus' '-d --model opus --continue'
+args_case 'claude --debug=$(touch pwned) --model opus' '--continue'
+args_case 'claude --debug fix the build' '--debug --continue'
 # With claude running, the hook reads its arguments one by one (/proc/PID/cmdline): nothing to guess. What needs it
 # is quoted for the shell that types the line back; what quotes cannot hold safely in every shell is dropped.
 mkdir -p "$WORK/my dir"
@@ -570,6 +575,7 @@ live_case "--add-dir gone lib --verbose" "--add-dir gone lib --verbose --continu
 live_case "--model 'claude-opus-5-5[1m]'" "--model 'claude-opus-5-5[1m]' --continue"
 live_case "--verbose 'fix the build; touch pwned'" "--verbose --continue"
 live_case "--model 'x;touch pwned'" "--model 'x;touch pwned' --continue"
+live_case "--debug='!mcp,!hooks' --model opus" "'--debug=!mcp,!hooks' --model opus --continue"
 live_case "--add-dir=\"my dir\"" "'--add-dir=my dir' --continue"
 live_case "--model \"it's\" --verbose" "--continue"
 live_case "--model 'a\\b' --verbose" "--continue"

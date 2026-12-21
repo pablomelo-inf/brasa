@@ -796,7 +796,12 @@ claude_options() {
     [[ $w == *=* ]] && value=${w#*=}
     case $name in
       -c|--continue) continue ;;
-      --dangerously-skip-permissions|--allow-dangerously-skip-permissions|--verbose|--debug|--ide|--chrome|--no-chrome|--strict-mcp-config)
+      -d) [ "$w" = "$name" ] || break
+        rest+=("$w") ;;
+      --debug) # its filter comes only with "=": a word after it is a prompt
+        [ "$w" = "$name" ] || claude_value "$value" || break
+        rest+=("$w") ;;
+      --dangerously-skip-permissions|--allow-dangerously-skip-permissions|--verbose|--ide|--chrome|--no-chrome|--strict-mcp-config)
         [ "$w" = "$name" ] || break
         rest+=("$w") ;;
       -r|--resume)
