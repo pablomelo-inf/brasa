@@ -537,6 +537,16 @@ args_case 'claude -r --verbose' '-r --verbose'
 args_case 'claude --resume a;touch pwned' '--continue'
 args_case 'claude --resume=$(id)' '--continue'
 args_case 'claude -c --model claude-opus-5-5[1m]' '--model claude-opus-5-5[1m] --continue'
+# --add-dir and --mcp-config take several values. ps does not show where they end and a prompt begins, so a further
+# word comes back only if it names what the option takes: a folder or a file, seen from the pane's folder.
+mkdir -p "$WORK/apps" "$WORK/lib"; : > "$WORK/a.json"; : > "$WORK/b.json"
+args_case "claude --add-dir apps $WORK/lib --model opus" "--add-dir apps $WORK/lib --model opus --continue"
+args_case 'claude --mcp-config a.json b.json --model opus' '--mcp-config a.json b.json --model opus --continue'
+args_case 'claude --add-dir apps lib fix the build; touch pwned' '--add-dir apps lib --continue'
+args_case 'claude --add-dir apps a.json --model opus' '--add-dir apps --continue'
+args_case 'claude --mcp-config a.json lib' '--mcp-config a.json --continue'
+args_case 'claude --add-dir=apps lib' '--add-dir=apps --continue'
+args_case 'claude --model opus lib' '--model opus --continue'
 q tm _save-hook "$WORK/saves/missing.txt" && ok "save hook: a missing file is a no-op" || fail "save hook: failed on a missing file"
 # resurrect drops a save equal to the last one and leaves "last" alone: its date then says when the sessions
 # last CHANGED, not when the last save ran, and the window showed "last save 3 h ago" after a save. Every save

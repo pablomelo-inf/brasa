@@ -730,7 +730,8 @@ save_hook() {
       done
       # The ID is typed into a shell on restore: only a plain UUID passes.
       [[ $id =~ ^[0-9a-fA-F-]{8,64}$ ]] || id=
-      claude_options "$id" "${words[@]:c+1}"
+      dir=${f[7]#:}; dir=${dir//\\ / }
+      claude_options "$id" "$dir" "${words[@]:c+1}"
       if [ -n "$id" ]; then rest+=(--resume "$id"); elif [ "$had_resume" = 0 ]; then rest+=(--continue); fi
       f[10]=":claude ${rest[*]}"
     fi
@@ -740,14 +741,16 @@ save_hook() {
   if save_complete "$tmp"; then mv -f "$tmp" "$file"; else rm -f -- "$tmp"; fi
 }
 
-# Sets rest and had_resume from what a claude pane was started with: claude_options ID WORD...
+# Sets rest and had_resume from what a claude pane was started with: claude_options ID FOLDER WORD...
 # The result is typed into a shell on restore, and ps lost the quotes that kept a prompt as one argument.
 # So only the options it starts with come back, from this list and with plain values: the first word that
-# is not one of them ends it (a prompt, and whatever it says, is never typed again).
+# is not one of them ends it (a prompt, and whatever it says, is never typed again). --add-dir and --mcp-config
+# take several values, and ps does not show where they end: a further word comes back only if it names a folder
+# (or a file) that exists, seen from FOLDER, the pane's.
 claude_options() {
-  local id=$1 w name value
+  local id=$1 folder=$2 w name value path kind
   local plain='^[][A-Za-z0-9_./:@%+,=-]+$' # no space, quote, $, ;, &, |, <, >, (, ), backtick or newline
-  shift
+  shift 2
   rest=(); had_resume=0
   while [ $# -gt 0 ]; do
     w=$1; shift
@@ -771,6 +774,12 @@ claude_options() {
         else
           [ $# -gt 0 ] && [[ $1 != -* && $1 =~ $plain ]] || break
           rest+=("$w" "$1"); shift
+          case $w in --add-dir) kind=-d ;; --mcp-config) kind=-f ;; *) continue ;; esac
+          while [ $# -gt 0 ] && [[ $1 != -* && $1 =~ $plain ]]; do
+            path=$1; [[ $path == /* ]] || path=$folder/$path
+            test "$kind" "$path" || break
+            rest+=("$1"); shift
+          done
         fi ;;
       *) break ;;
     esac
