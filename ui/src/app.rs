@@ -7,11 +7,13 @@ use crate::engine::{Action, Engine};
 use crate::folders;
 use crate::i18n::{Lang, Texts, fill};
 use crate::logic::{self, Age};
+use crate::picker::Folder;
 use crate::terminal::{Search, Terminal};
 use crate::tmux::Session;
 use crate::widgets::*;
 use crate::wizard::{Assistant, Page, Progress};
 use eframe::egui::{self, Color32, Key, RichText};
+use raw_window_handle::HasWindowHandle;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -98,6 +100,8 @@ pub(crate) enum Outcome {
     Close,
     Chose(Lang),
     Run(Action),
+    /// Ask the desktop for a folder, starting at the one typed.
+    PickFolder(String),
 }
 
 struct Status {
@@ -135,6 +139,12 @@ pub struct BrasaApp {
     /// Put the keyboard in the dialog's first field (or the filter) on the next frame.
     focus_dialog: bool,
     focus_filter: bool,
+    /// The system's folder dialog, while it is open: its answer comes here.
+    picking: Option<Receiver<Folder>>,
+    /// This window, as the portal names it ("x11:ID"), so its dialog stays on top of it; empty if unknown.
+    window: String,
+    /// This desktop has none: the button shows the window's own list of folders.
+    own_browser: bool,
     /// The search in the screen preview: its text, the match in focus, and whether to scroll to it.
     search: String,
     hit: usize,
@@ -230,6 +240,9 @@ impl BrasaApp {
             focus_dialog: dialog.is_some(),
             dialog,
             focus_filter: false,
+            picking: None,
+            window: String::new(),
+            own_browser: false,
             search: String::new(),
             hit: 0,
             scroll_to_hit: false,
@@ -601,7 +614,52 @@ impl BrasaApp {
         }
     }
 
+    /// Opens the system's folder dialog: on a thread in the real window (it waits for the person),
+    /// right away in tests.
+    fn pick_folder(&mut self, typed: &str, ctx: &egui::Context) {
+        let start = folders::start(typed, &self.opts.home);
+        let title = self.t().folder;
+        let (tx, rx) = channel();
+        self.picking = Some(rx);
+        let (engine, ctx) = (self.engine.clone(), ctx.clone());
+        let parent = self.window.clone();
+        let ask = move || {
+            let _ = tx.send(engine.pick_folder(&start, title, &parent));
+        };
+        if self.opts.background {
+            std::thread::spawn(move || {
+                ask();
+                ctx.request_repaint();
+            });
+        } else {
+            ask();
+            self.take_folder();
+        }
+    }
+
+    /// The folder dialog's answer goes to the new-session dialog, if it is still the one open.
+    fn take_folder(&mut self) {
+        let Some(answer) = self.picking.as_ref().and_then(|rx| rx.try_recv().ok()) else {
+            return;
+        };
+        self.picking = None;
+        let Some(Dialog::New { dir, browsing, .. }) = &mut self.dialog else {
+            return;
+        };
+        match answer {
+            Folder::Chosen(path) => *dir = folders::shorten(&path, &self.opts.home),
+            Folder::Cancelled => {}
+            Folder::Unavailable => {
+                self.own_browser = true;
+                let start = folders::start(dir, &self.opts.home);
+                *browsing = Some(folders::Listing::read(start));
+            }
+        }
+    }
+
     fn open_dialog(&mut self, d: Dialog) {
+        // An answer still on its way was for the dialog before.
+        self.picking = None;
         self.dialog = Some(d);
         self.focus_dialog = true;
     }
@@ -663,6 +721,7 @@ impl BrasaApp {
         while let Ok(result) = self.done_rx.try_recv() {
             self.finish(result);
         }
+        self.take_folder();
         if self.assistant.is_some() {
             self.assistant_frame(ui, &ctx);
             self.smoke(&ctx);
@@ -709,6 +768,10 @@ impl BrasaApp {
                 Outcome::Close => {}
                 Outcome::Chose(l) => self.choose_language(l),
                 Outcome::Run(action) => self.run(action, &ctx),
+                Outcome::PickFolder(typed) => {
+                    self.dialog = Some(d);
+                    self.pick_folder(&typed, &ctx);
+                }
             }
         }
         // Only the frame a dialog opens focuses its field; later frames leave the keyboard where it is.
@@ -1258,7 +1321,11 @@ impl BrasaApp {
                     field(ui, t.name_field, name, focus, f32::INFINITY);
                     field(ui, t.folder, dir, false, f32::INFINITY);
                     // Nobody remembers a path: the folder can be found by walking through them.
-                    if ui.button(t.browse).clicked() {
+                    let idle = self.picking.is_none();
+                    if ui.add_enabled(idle, egui::Button::new(t.browse)).clicked() {
+                        if !self.own_browser {
+                            return Outcome::PickFolder(dir.clone());
+                        }
                         *browsing = match browsing {
                             Some(_) => None,
                             None => {
@@ -1277,7 +1344,9 @@ impl BrasaApp {
                         }
                     }
                     ui.add_space(6.0);
-                    if let Some(o) = buttons(ui, t, t.create, enter) {
+                    // The folder is still being chosen: creating now would use the old one.
+                    let ready = self.picking.is_none();
+                    if let Some(o) = buttons(ui, t, t.create, enter, ready) {
                         return confirm(o, || Action::Create {
                             name: name.clone(),
                             dir: dir.clone(),
@@ -1289,7 +1358,7 @@ impl BrasaApp {
                     ui.label(RichText::new(t.rename_text).color(color::MUTED));
                     ui.add_space(8.0);
                     field(ui, t.name_field, to, focus, f32::INFINITY);
-                    if let Some(o) = buttons(ui, t, t.ok, enter) {
+                    if let Some(o) = buttons(ui, t, t.ok, enter, true) {
                         if *to == *old {
                             return Outcome::Close;
                         }
@@ -1378,7 +1447,12 @@ impl BrasaApp {
 }
 
 impl eframe::App for BrasaApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if self.window.is_empty()
+            && let Ok(handle) = frame.window_handle()
+        {
+            self.window = crate::picker::parent_id(handle.as_raw());
+        }
         BrasaApp::ui(self, ui);
     }
 }
@@ -1406,6 +1480,10 @@ mod tests {
         notices: Mutex<Vec<(String, String)>>,
         /// A tmux server of the test: the window's terminals attach to it and it counts the clients.
         server: Mutex<Option<Vec<(String, String)>>>,
+        /// What the system's folder dialog answers, and the folders it was opened in.
+        pick: Mutex<Folder>,
+        asked: Mutex<Vec<std::path::PathBuf>>,
+        parents: Mutex<Vec<String>>,
     }
 
     impl Engine for Fake {
@@ -1444,6 +1522,11 @@ mod tests {
             let server = self.server.lock().unwrap();
             Terminal::attach(session, server.as_ref()?, (80, 24), None).ok()
         }
+        fn pick_folder(&self, start: &std::path::Path, _: &str, parent: &str) -> Folder {
+            self.parents.lock().unwrap().push(parent.to_string());
+            self.asked.lock().unwrap().push(start.to_path_buf());
+            self.pick.lock().unwrap().clone()
+        }
         fn run(&self, args: &[String]) -> Result<String, String> {
             self.calls.lock().unwrap().push(args.to_vec());
             if let Some((command, error)) = *self.fail_on.lock().unwrap()
@@ -1480,6 +1563,9 @@ mod tests {
             now: Mutex::new(1000),
             notices: Mutex::new(Vec::new()),
             server: Default::default(),
+            pick: Mutex::new(Folder::Unavailable),
+            asked: Default::default(),
+            parents: Default::default(),
         })
     }
 
@@ -1927,6 +2013,70 @@ mod tests {
     }
 
     #[test]
+    fn the_folder_comes_from_the_systems_dialog() {
+        let f = fake(&["a"]);
+        *f.pick.lock().unwrap() = Folder::Chosen("/home/u/work".into());
+        let mut h = english("system-folder", f.clone());
+        h.key_press(Key::N);
+        h.run();
+        click(&mut h, "Browse…");
+        h.run();
+        assert_eq!(f.asked.lock().unwrap().len(), 1);
+        let Some(Dialog::New { dir, browsing, .. }) = &h.state().dialog else {
+            panic!("the dialog stays open");
+        };
+        assert_eq!(dir, "~/work");
+        assert!(browsing.is_none(), "no list of our own");
+    }
+
+    #[test]
+    fn the_systems_dialog_is_told_which_window_asks() {
+        let f = fake(&["a"]);
+        let mut h = english("system-folder-parent", f.clone());
+        h.state_mut().window = "x11:2a".into();
+        h.key_press(Key::N);
+        h.run();
+        click(&mut h, "Browse…");
+        assert_eq!(*f.parents.lock().unwrap(), ["x11:2a"]);
+    }
+
+    #[test]
+    fn a_cancelled_system_dialog_changes_nothing() {
+        let f = fake(&["a"]);
+        *f.pick.lock().unwrap() = Folder::Cancelled;
+        let mut h = english("system-folder-cancel", f.clone());
+        h.key_press(Key::N);
+        h.run();
+        click(&mut h, "Browse…");
+        h.run();
+        let Some(Dialog::New { dir, browsing, .. }) = &h.state().dialog else {
+            panic!("the dialog stays open");
+        };
+        assert_eq!((dir.as_str(), browsing.is_none()), ("~", true));
+    }
+
+    #[test]
+    fn nothing_is_created_while_the_systems_dialog_is_open() {
+        let f = fake(&["a"]);
+        let mut h = english("system-folder-busy", f.clone());
+        h.key_press(Key::N);
+        h.run();
+        if let Some(Dialog::New { name, .. }) = &mut h.state_mut().dialog {
+            *name = "work".into();
+        }
+        // The dialog is open: nothing has answered yet.
+        let (_answer, rx) = channel();
+        h.state_mut().picking = Some(rx);
+        h.run();
+        h.key_press(Key::Enter);
+        h.run();
+        h.get_by_label("Create").click();
+        h.run();
+        assert!(calls(&f).is_empty(), "the folder is still being chosen");
+        assert!(h.state().dialog.is_some());
+    }
+
+    #[test]
     fn the_folder_can_be_picked_by_browsing() {
         let folders = ["alpha", "beta/inner", ".hidden"].map(String::from);
         let (home, mut h, f) = picker_over("pick", &folders, &["note.txt"]);
@@ -1983,6 +2133,8 @@ mod tests {
         h.get_by_label("+ New").click();
         h.run();
         h.get_by_label("Browse…").click();
+        // The desktop is asked first; its answer ("no dialog") brings the list a frame later.
+        h.run_steps(8);
         h.run();
         (home, h, f)
     }

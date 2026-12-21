@@ -474,6 +474,8 @@ dependencies = [
  "egui",
  "egui_kittest",
  "epaint",
+ "raw-window-handle",
+ "zbus",
 ]
 
 [[package]]

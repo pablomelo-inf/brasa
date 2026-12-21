@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- brasa: **Browse…** in the new-session dialog opens the system's folder dialog (the desktop portal, the same window other programs use). The window's own list of folders is only used where the desktop has no such dialog. On X11 the dialog stays on top of the window. While it is open, **Create** waits for it.
+
 ## 3.5.2
 
 ### Fixed

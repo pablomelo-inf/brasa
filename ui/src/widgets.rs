@@ -312,11 +312,19 @@ pub(crate) fn folder_browser(
     out
 }
 
-/// OK and Cancel: Some(true) for OK (or Enter), Some(false) for Cancel, None while neither.
-pub(crate) fn buttons(ui: &mut egui::Ui, t: &Texts, ok: &str, enter: bool) -> Option<bool> {
+/// OK and Cancel: Some(true) for OK (or Enter), Some(false) for Cancel, None while neither. OK and Enter
+/// do nothing while not READY.
+pub(crate) fn buttons(
+    ui: &mut egui::Ui,
+    t: &Texts,
+    ok: &str,
+    enter: bool,
+    ready: bool,
+) -> Option<bool> {
     let mut out = None;
     ui.horizontal(|ui| {
-        if primary(ui, ok).clicked() || enter {
+        let clicked = ui.add_enabled_ui(ready, |ui| primary(ui, ok).clicked());
+        if clicked.inner || (ready && enter) {
             out = Some(true);
         }
         if ui.button(t.cancel).clicked() {

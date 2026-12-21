@@ -17,6 +17,10 @@ egui = { version = "0.38", default-features = false, features = ["monochrome_emo
 # Color emoji: the system's font (Noto Color Emoji) is bitmaps in PNG, which epaint draws only with this.
 # It adds a small CPU rasterizer (vello_cpu) and a PNG decoder; epaint is the crate egui already uses.
 epaint = { version = "0.38", default-features = false, features = ["color_fonts"] }
+# The system's folder dialog (xdg-desktop-portal). accesskit already brings this crate.
+# The window's id, for that dialog to stay on top of it. eframe already brings this crate.
+raw-window-handle = "0.6"
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 
 [dev-dependencies]
 # Drives the real interface in tests (clicks, keys, text) without a screen.

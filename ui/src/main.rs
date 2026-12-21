@@ -9,6 +9,7 @@ mod folders;
 mod fonts;
 mod i18n;
 mod logic;
+mod picker;
 mod terminal;
 mod tmux;
 mod widgets;
