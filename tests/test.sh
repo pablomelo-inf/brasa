@@ -439,6 +439,7 @@ if [ -f "$WORK/claude-id" ]; then
   printf '{"pid":%s,"sessionId":"%s","cwd":"/x"}' \$\$ "\$(cat "$WORK/claude-id")" > "\$HOME/.claude/sessions/\$\$.json"
 fi
 # Logged last: once the line is there, the session file is written too (the tests wait on it).
+echo "argc:\$#" >> "$WORK/claude.log"
 echo "args:\$*" >> "$WORK/claude.log"
 sleep 600
 EOS
@@ -536,7 +537,7 @@ args_case 'claude --dangerously-skip-permissions --permission-mode=plan --add-di
 args_case 'claude -r --verbose' '-r --verbose'
 args_case 'claude --resume a;touch pwned' '--continue'
 args_case 'claude --resume=$(id)' '--continue'
-args_case 'claude -c --model claude-opus-5-5[1m]' '--model claude-opus-5-5[1m] --continue'
+args_case 'claude -c --model claude-opus-5-5[1m]' "--model 'claude-opus-5-5[1m]' --continue"
 # --add-dir and --mcp-config take several values. ps does not show where they end and a prompt begins, so a further
 # word comes back only if it names what the option takes: a folder or a file, seen from the pane's folder.
 mkdir -p "$WORK/apps" "$WORK/lib"; : > "$WORK/a.json"; : > "$WORK/b.json"
@@ -547,6 +548,41 @@ args_case 'claude --add-dir apps a.json --model opus' '--add-dir apps --continue
 args_case 'claude --mcp-config a.json lib' '--mcp-config a.json --continue'
 args_case 'claude --add-dir=apps lib' '--add-dir=apps --continue'
 args_case 'claude --model opus lib' '--model opus --continue'
+# With claude running, the hook reads its arguments one by one (/proc/PID/cmdline): nothing to guess. What needs it
+# is quoted for the shell that types the line back; what quotes cannot hold safely in every shell is dropped.
+mkdir -p "$WORK/my dir"
+live_case() { # live_case 'arguments as typed in a shell' "what the save must hold after claude"
+  tmux new-session -d -s live -c "$WORK"
+  : > "$WORK/claude.log"
+  tmux send-keys -t =live: "PATH='$WORK/fakebin':\$PATH claude $1" Enter
+  wait_for "grep -q '^args:' '$WORK/claude.log'" || fail "live claude did not start: $1"
+  local w p full got
+  read -r w p <<<"$(wi live)"
+  full=$(ps -o args= --ppid "$(tmux display -p -t =live: '#{pane_pid}')" | head -n 1)
+  printf '%s\n' "pane${T}live${T}$w${T}1${T}:*${T}$p${T}t${T}:$WORK${T}1${T}claude${T}:$full" "state${T}live${T}" > "$WORK/saves/live.txt"
+  q tm _save-hook "$WORK/saves/live.txt"
+  got=$(head -n 1 "$WORK/saves/live.txt" | cut -f11)
+  [ "$got" = ":claude $2" ] && ok "save hook, running: '$1' comes back as 'claude $2'" || fail "save hook, running: '$1' came back as '$got'"
+  tmux kill-session -t =live
+}
+live_case "--add-dir 'my dir' lib --model opus" "--add-dir 'my dir' lib --model opus --continue"
+live_case "--add-dir gone lib --verbose" "--add-dir gone lib --verbose --continue"
+live_case "--model 'claude-opus-5-5[1m]'" "--model 'claude-opus-5-5[1m]' --continue"
+live_case "--verbose 'fix the build; touch pwned'" "--verbose --continue"
+live_case "--model 'x;touch pwned'" "--model 'x;touch pwned' --continue"
+live_case "--add-dir=\"my dir\"" "'--add-dir=my dir' --continue"
+live_case "--model \"it's\" --verbose" "--continue"
+live_case "--model 'a\\b' --verbose" "--continue"
+live_case "--model \$'a\\tb' --verbose" "--continue"
+# A claude that died before the save gets the previous save's line, quotes and all.
+mkdir -p "$WORK/defq"
+dq="pane${T}d1${T}1${T}1${T}:*${T}1${T}t${T}:$WORK${T}1${T}claude${T}"
+printf '%s\n' "$dq:claude --add-dir 'my dir' --model 'x;y' --continue" "state${T}d1${T}" > "$WORK/defq/last"
+printf '%s\n' "$dq:[claude] <defunct>" "state${T}d1${T}" > "$WORK/defq/new.txt"
+q tm _save-hook "$WORK/defq/new.txt"
+[ "$(head -n 1 "$WORK/defq/new.txt" | cut -f11)" = ":claude --add-dir 'my dir' --model 'x;y' --continue" ] \
+  && ok "save hook: a dead claude keeps the quoted line of the previous save" \
+  || fail "save hook, defunct quoted: '$(head -n 1 "$WORK/defq/new.txt" | cut -f11)'"
 q tm _save-hook "$WORK/saves/missing.txt" && ok "save hook: a missing file is a no-op" || fail "save hook: failed on a missing file"
 # resurrect drops a save equal to the last one and leaves "last" alone: its date then says when the sessions
 # last CHANGED, not when the last save ran, and the window showed "last save 3 h ago" after a save. Every save
@@ -727,17 +763,18 @@ if [ "${RUN_NETWORK:-0}" = 1 ]; then
   wait_for "! tmux has-session -t =0 2>/dev/null"
   # The line in the save is typed as it is. resurrect's "->" form rebuilds it with a sed that cuts up to the last
   # "claude" in the line, so an option whose value has it ("--model claude-...") was lost.
-  opts="--model claude-opus-5-5"
+  mkdir -p "$WORK/my dir"
+  opts="--model claude-opus-5-5 --add-dir $WORK/my dir"
   echo "$id_b" > "$WORK/claude-id"
   rm -rf "$HOME/.claude/sessions"; : > "$WORK/claude.log"
   tmux respawn-pane -k -t =work: -c "$WORK"
-  tmux send-keys -t =work: "PATH='$WORK/fakebin':\$PATH claude $opts" Enter
+  tmux send-keys -t =work: "PATH='$WORK/fakebin':\$PATH claude --model claude-opus-5-5 --add-dir '$WORK/my dir'" Enter
   wait_for "grep -qx 'args:$opts' '$WORK/claude.log'" || fail "fake claude (options) did not start"
   rm -f "$WORK/claude-id"
   stop_save
   no_tmux; : > "$WORK/claude.log"
   nolocale sh -c "$(unit_cmd ExecStart)"
-  wait_for "grep -qx 'args:$opts --resume $id_b' '$WORK/claude.log'" && ok "restore: claude gets its saved options back as written" \
+  wait_for "grep -qx 'args:$opts --resume $id_b' '$WORK/claude.log'" && grep -qx 'argc:6' "$WORK/claude.log" && ok "restore: claude gets its options back, a folder with a space as one argument" \
     || fail "claude restored with other options: $(tr '\n' '|' < "$WORK/claude.log")"
   wait_for "! tmux has-session -t =0 2>/dev/null"
   # A pane with an empty title (claude leaves it so at times): resurrect shifted its line and the
