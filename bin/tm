@@ -659,7 +659,7 @@ save_complete() { [ -s "$1" ] && [ -z "$(tail -c 1 -- "$1")" ] && tail -n 1 -- "
 #    claude pane: it gets the previous save's command back, or a plain claude.
 # 4. The date of "last" is renewed on every save (below), so the window's "last save" is when a save last ran.
 save_hook() {
-  local file=${1:-} prev line s w p pane_pid pid id dir old key i c had_resume
+  local file=${1:-} prev line s w p pane_pid pid id dir old key c had_resume
   local -A pids=() prev_dirs=() prev_cmds=()
   local -a f words rest
   [ -f "$file" ] || return 0
@@ -730,24 +730,51 @@ save_hook() {
       done
       # The ID is typed into a shell on restore: only a plain UUID passes.
       [[ $id =~ ^[0-9a-fA-F-]{8,64}$ ]] || id=
-      rest=(); had_resume=0; i=$((c + 1))
-      while [ $i -lt ${#words[@]} ]; do
-        w=${words[$i]}
-        case $w in
-          -c|--continue) ;;
-          -r|--resume) had_resume=1; [ -n "$id" ] || rest+=("$w" "${words[$((i + 1))]:-}"); i=$((i + 1)) ;;
-          --resume=*) had_resume=1; [ -n "$id" ] || rest+=("$w") ;;
-          *) rest+=("$w") ;;
-        esac
-        i=$((i + 1))
-      done
-      if [ -n "$id" ]; then rest+=(--resume "$id"); elif [ $had_resume = 0 ]; then rest+=(--continue); fi
+      claude_options "$id" "${words[@]:c+1}"
+      if [ -n "$id" ]; then rest+=(--resume "$id"); elif [ "$had_resume" = 0 ]; then rest+=(--continue); fi
       f[10]=":claude ${rest[*]}"
     fi
     (IFS=$'\t'; printf '%s\n' "${f[*]}")
   done < "$file" > "$tmp"
   # The same on the way back: a rewrite cut off by a full disk does not replace what resurrect wrote.
   if save_complete "$tmp"; then mv -f "$tmp" "$file"; else rm -f -- "$tmp"; fi
+}
+
+# Sets rest and had_resume from what a claude pane was started with: claude_options ID WORD...
+# The result is typed into a shell on restore, and ps lost the quotes that kept a prompt as one argument.
+# So only the options it starts with come back, from this list and with plain values: the first word that
+# is not one of them ends it (a prompt, and whatever it says, is never typed again).
+claude_options() {
+  local id=$1 w name value
+  local plain='^[][A-Za-z0-9_./:@%+,=-]+$' # no space, quote, $, ;, &, |, <, >, (, ), backtick or newline
+  shift
+  rest=(); had_resume=0
+  while [ $# -gt 0 ]; do
+    w=$1; shift
+    name=${w%%=*}; value=
+    [[ $w == *=* ]] && value=${w#*=}
+    case $name in
+      -c|--continue) continue ;;
+      --dangerously-skip-permissions|--allow-dangerously-skip-permissions|--verbose|--debug|--ide|--chrome|--no-chrome|--strict-mcp-config)
+        [ "$w" = "$name" ] || break
+        rest+=("$w") ;;
+      -r|--resume)
+        # The ID just read replaces whatever was given; a value of its own is kept only if plain.
+        [ "$w" != "$name" ] || { [ $# -gt 0 ] && [[ $1 != -* ]] && { value=$1; shift; }; }
+        [ -z "$value" ] || [[ $value =~ $plain ]] || break
+        had_resume=1
+        [ -n "$id" ] || { if [ "$w" != "$name" ]; then rest+=("$w"); else rest+=("$w" ${value:+"$value"}); fi; } ;;
+      --model|--permission-mode|--effort|--add-dir|--agent|--settings|--mcp-config|--fallback-model)
+        if [ "$w" != "$name" ]; then
+          [[ $value =~ $plain ]] || break
+          rest+=("$w")
+        else
+          [ $# -gt 0 ] && [[ $1 != -* && $1 =~ $plain ]] || break
+          rest+=("$w" "$1"); shift
+        fi ;;
+      *) break ;;
+    esac
+  done
 }
 
 # Hidden helpers for the completions and tests.

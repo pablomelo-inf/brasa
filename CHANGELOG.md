@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- Restoring a `claude` pane no longer types back what it was asked on the command line. The save kept the whole line without its quotes, so `claude "fix it; rm -rf build"` came back as two commands, run by the shell at boot. Only the options claude was started with are kept now (from a known list, with plain values), plus `--resume` for its conversation.
+
 ## 3.5.2
 
 ### Fixed

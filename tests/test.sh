@@ -518,6 +518,25 @@ line() { grep -P "^pane\t$1\t" "$WORK/saves/new.txt"; }
   && ok "save hook: a dead process that is not claude is left alone" || fail "save hook: c11 is '$(line c11 | cut -f11)'"
 diff <(grep -v '^pane' "$WORK/saves/orig.txt") <(grep -v '^pane' "$WORK/saves/new.txt") >/dev/null \
   && ok "save hook: window and state lines untouched" || fail "save hook: changed other lines"
+# What claude was given is typed into a shell on restore, and ps lost its quotes: only the options it starts with,
+# from a known list and with plain values, may come back. A prompt, and anything after it, is dropped.
+args_case() { # args_case "claude as ps shows it" "what the save must hold after claude"
+  printf '%s\n' "pane${T}a1${T}1${T}1${T}:*${T}1${T}t${T}:$WORK${T}1${T}claude${T}:$1" "state${T}a1${T}" > "$WORK/saves/args.txt"
+  q tm _save-hook "$WORK/saves/args.txt"
+  local got; got=$(head -n 1 "$WORK/saves/args.txt" | cut -f11)
+  [ "$got" = ":claude $2" ] && ok "save hook: '$1' comes back as 'claude $2'" || fail "save hook: '$1' came back as '$got'"
+}
+args_case 'claude fix the build; touch pwned' '--continue'
+args_case 'claude --model opus why does $(touch pwned) fail `id` > x' '--model opus --continue'
+args_case 'claude explain the flag --dangerously-skip-permissions' '--continue'
+args_case 'claude --model x;touch pwned' '--continue'
+args_case 'claude --append-system-prompt be nice; touch pwned' '--continue'
+args_case 'claude --dangerously-skip-permissions --permission-mode=plan --add-dir /srv/a do it' \
+  '--dangerously-skip-permissions --permission-mode=plan --add-dir /srv/a --continue'
+args_case 'claude -r --verbose' '-r --verbose'
+args_case 'claude --resume a;touch pwned' '--continue'
+args_case 'claude --resume=$(id)' '--continue'
+args_case 'claude -c --model claude-opus-5-5[1m]' '--model claude-opus-5-5[1m] --continue'
 q tm _save-hook "$WORK/saves/missing.txt" && ok "save hook: a missing file is a no-op" || fail "save hook: failed on a missing file"
 # resurrect drops a save equal to the last one and leaves "last" alone: its date then says when the sessions
 # last CHANGED, not when the last save ran, and the window showed "last save 3 h ago" after a save. Every save
