@@ -391,9 +391,15 @@ impl BrasaApp {
 
     /// The loose terminals still running, as rows of the list.
     fn loose_rows(&self) -> Vec<Session> {
-        self.terminals
+        let mut loose: Vec<(&String, &Terminal)> = self
+            .terminals
             .iter()
             .filter(|(_, t)| t.is_loose() && !t.exited())
+            .collect();
+        // In the order they were opened ("terminal:2" before "terminal:10"): the map has none.
+        loose.sort_by_key(|(name, _)| (name.len(), name.as_str()));
+        loose
+            .into_iter()
             .map(|(name, t)| {
                 let folder = t.folder().map(|f| f.display().to_string());
                 Session {
@@ -930,7 +936,7 @@ impl BrasaApp {
         } else if pressed(Key::Slash) {
             self.list_hidden = false;
             self.focus_filter = true;
-        } else if pressed(Key::F) {
+        } else if pressed(Key::F) && !self.current().is_some_and(|s| s.loose) {
             self.focus_search = true;
         }
     }
@@ -2791,6 +2797,34 @@ mod tests {
         settle(&mut h, &server, &["api", "book"]);
         assert!(listed(&h).contains(&"terminal:1".to_string()));
         assert_eq!(h.state().selected.as_deref(), Some("terminal:1"));
+    }
+
+    #[test]
+    fn the_search_key_leaves_nothing_pending_on_a_loose_terminal() {
+        let (_, mut h) = loose("loose-find");
+        h.key_press(Key::F);
+        h.run();
+        assert!(!h.state().focus_search);
+    }
+
+    #[test]
+    fn loose_terminals_keep_the_order_they_were_opened_in() {
+        let (f, mut h) = loose("loose-order");
+        for _ in 0..11 {
+            h.state_mut().open_loose(&egui::Context::default());
+        }
+        let want: Vec<String> = (1..=12).map(|i| format!("terminal:{i}")).collect();
+        for now in [1002, 1004, 1006] {
+            *f.now.lock().unwrap() = now;
+            // The mouse away from the list: over it, the window holds the order still by itself.
+            h.state_mut().list_hovered = false;
+            h.state_mut().refresh();
+            let rows: Vec<String> = listed(&h)
+                .into_iter()
+                .filter(|n| n.starts_with("terminal:"))
+                .collect();
+            assert_eq!(rows, want);
+        }
     }
 
     #[test]

@@ -679,6 +679,10 @@ impl Terminal {
 
     /// Searches the session's history with tmux's copy mode (the screen shows the match).
     pub fn search(&self, how: &Search) -> Result<(), String> {
+        // Without tmux there is no copy mode, and an empty name would point at some other session.
+        if self.loose {
+            return Ok(());
+        }
         let target = format!("={}:", self.session);
         let copy = |command: &str, arg: Option<&str>| {
             let mut args = vec!["send-keys", "-t", &target, "-X", command];
@@ -736,6 +740,9 @@ impl Terminal {
     /// Scrolls the session to POSITION lines up from the live screen (0: the live screen itself), in
     /// tmux's copy mode; past the oldest line it stops at the oldest.
     pub fn scroll_to(&self, position: u32) {
+        if self.loose {
+            return;
+        }
         let target = format!("={}:", self.session);
         if position == 0 {
             // Outside copy mode tmux says "not in a mode": nothing to do.
@@ -1836,6 +1843,17 @@ pub(crate) mod tests {
         fn drop(&mut self) {
             self.tmux(&["kill-server"]);
             let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn a_loose_terminal_never_asks_tmux_to_search_or_scroll() {
+        // A tmux that cannot be found: asking it for anything is an error.
+        let env = [("PATH".to_string(), "/nonexistent".to_string())];
+        let mut t = Terminal::shell("/bin/sh", "/tmp", &[], (80, 24), None).unwrap();
+        t.env = env.to_vec();
+        for how in [Search::Find("x".into()), Search::Next, Search::Stop] {
+            assert_eq!(t.search(&how), Ok(()), "{how:?}");
         }
     }
 
