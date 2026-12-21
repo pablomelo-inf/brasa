@@ -659,9 +659,9 @@ save_complete() { [ -s "$1" ] && [ -z "$(tail -c 1 -- "$1")" ] && tail -n 1 -- "
 #    claude pane: it gets the previous save's command back, or a plain claude.
 # 4. The date of "last" is renewed on every save (below), so the window's "last save" is when a save last ran.
 save_hook() {
-  local file=${1:-} prev line s w p pane_pid pid id dir old key i c had_resume
+  local file=${1:-} prev line s w p pane_pid pid id dir old key c had_resume running defunct exact
   local -A pids=() prev_dirs=() prev_cmds=()
-  local -a f words rest
+  local -a f words rest argv
   [ -f "$file" ] || return 0
   prev=$(dirname "$file")/last
   # 5. A broken save must not become "last". The hook runs before resurrect compares the two, so the file becomes
@@ -709,7 +709,9 @@ save_hook() {
       old=${old#:}; old=${old//\\ / }
       [ -d "$old" ] || f[7]=${prev_dirs[$key]}
     fi
+    defunct=0
     if [ "${f[10]}" = ":[claude] <defunct>" ]; then
+      defunct=1
       old=${prev_cmds[$key]:-}
       if [[ $old == ":claude" || $old == ":claude "* ]]; then f[10]=$old; else f[10]=":claude"; fi
     fi
@@ -720,34 +722,124 @@ save_hook() {
     else case $w in node|bun|deno|sh|bash) w=${words[1]:-}; [ "${w##*/}" = claude ] && c=1 ;; esac
     fi
     if [ $c -ge 0 ]; then
-      id=
+      id=; running=0; argv=()
       pane_pid=${pids[$key]:-}
       # claude is the pane shell's child, or the pane itself when it was started as the pane's command.
       for pid in ${pane_pid:+$pane_pid $(ps -o pid= --ppid "$pane_pid" 2>/dev/null)}; do
+        [ $running = 1 ] || { claude_argv "$pid" && running=1; }
         [ -f "$claude_dir/sessions/$pid.json" ] || continue
         id=$(sed -n 's/.*"sessionId" *: *"\([^"]*\)".*/\1/p' "$claude_dir/sessions/$pid.json" 2>/dev/null)
+        claude_argv "$pid" && running=1 # the one that has the conversation wins
         break
       done
       # The ID is typed into a shell on restore: only a plain UUID passes.
       [[ $id =~ ^[0-9a-fA-F-]{8,64}$ ]] || id=
-      rest=(); had_resume=0; i=$((c + 1))
-      while [ $i -lt ${#words[@]} ]; do
-        w=${words[$i]}
-        case $w in
-          -c|--continue) ;;
-          -r|--resume) had_resume=1; [ -n "$id" ] || rest+=("$w" "${words[$((i + 1))]:-}"); i=$((i + 1)) ;;
-          --resume=*) had_resume=1; [ -n "$id" ] || rest+=("$w") ;;
-          *) rest+=("$w") ;;
-        esac
-        i=$((i + 1))
-      done
-      if [ -n "$id" ]; then rest+=(--resume "$id"); elif [ $had_resume = 0 ]; then rest+=(--continue); fi
+      dir=${f[7]#:}; dir=${dir//\\ / }
+      # The arguments: the process's own list; a dead one's from the quoted line of the previous save; else
+      # the words of what ps printed, where nothing says where one argument ends.
+      exact=1
+      if [ $running = 0 ]; then
+        if [ $defunct = 1 ]; then quoted_words "${f[10]#:}"; else exact=0; fi
+        argv=("${words[@]:c+1}")
+      fi
+      claude_options "$id" "$dir" "$exact" "${argv[@]}"
+      if [ -n "$id" ]; then rest+=(--resume "$id"); elif [ "$had_resume" = 0 ]; then rest+=(--continue); fi
       f[10]=":claude ${rest[*]}"
     fi
     (IFS=$'\t'; printf '%s\n' "${f[*]}")
   done < "$file" > "$tmp"
   # The same on the way back: a rewrite cut off by a full disk does not replace what resurrect wrote.
   if save_complete "$tmp"; then mv -f "$tmp" "$file"; else rm -f -- "$tmp"; fi
+}
+
+# Sets argv to the arguments of process PID, if it is a claude: claude_argv PID
+claude_argv() {
+  local -a a=()
+  local w
+  [ -r "/proc/$1/cmdline" ] || return 1
+  mapfile -d '' -t a 2>/dev/null < "/proc/$1/cmdline"
+  w=${a[0]:-}
+  case ${w##*/} in
+    claude) argv=("${a[@]:1}") ;;
+    node|bun|deno|sh|bash) w=${a[1]:-}; [ "${w##*/}" = claude ] || return 1; argv=("${a[@]:2}") ;;
+    *) return 1 ;;
+  esac
+}
+
+# Sets words from a line claude_options wrote: plain words, and '...' ones, which may hold spaces.
+quoted_words() {
+  local s=$1 w re="^ *('[^']*'|[^ ']+)(.*)$"
+  words=()
+  while [[ $s =~ $re ]]; do
+    w=${BASH_REMATCH[1]}; s=${BASH_REMATCH[2]}
+    [[ $w != \'* ]] || w=${w:1:${#w}-2}
+    words+=("$w")
+  done
+}
+
+# Sets rest and had_resume from what a claude pane was started with: claude_options ID FOLDER EXACT WORD...
+# rest is typed into a shell on restore, so only the options claude starts with come back, from this list: the
+# first word that is not one of them ends it (a prompt, and whatever it says, is never typed again).
+# EXACT=1: each WORD is one argument, any value that '...' holds in every shell passes. EXACT=0: the words of a
+# ps line, where quotes were lost: only plain values pass, and a further value of --add-dir or --mcp-config only
+# if it names a folder (or a file) that exists, seen from FOLDER, the pane's.
+claude_options() {
+  local id=$1 folder=$2 exact=$3 w name value path kind
+  local plain='^[][A-Za-z0-9_./:@%+,=-]+$' # no space, quote, $, ;, &, |, <, >, (, ), backtick or newline
+  local bare='^[A-Za-z0-9_./:@%+,=-]+$'    # typed without quotes ([ ] are a pattern for the shell)
+  local -a out=()
+  shift 3
+  rest=(); had_resume=0
+  while [ $# -gt 0 ]; do
+    w=$1; shift
+    name=${w%%=*}; value=
+    [[ $w == *=* ]] && value=${w#*=}
+    case $name in
+      -c|--continue) continue ;;
+      -d) [ "$w" = "$name" ] || break
+        rest+=("$w") ;;
+      --debug) # its filter comes only with "=": a word after it is a prompt
+        [ "$w" = "$name" ] || claude_value "$value" || break
+        rest+=("$w") ;;
+      --dangerously-skip-permissions|--allow-dangerously-skip-permissions|--verbose|--ide|--chrome|--no-chrome|--strict-mcp-config)
+        [ "$w" = "$name" ] || break
+        rest+=("$w") ;;
+      -r|--resume)
+        # The ID just read replaces whatever was given.
+        [ "$w" != "$name" ] || { [ $# -gt 0 ] && [[ $1 != -* ]] && { value=$1; shift; }; }
+        [ -z "$value" ] || claude_value "$value" || break
+        had_resume=1
+        [ -n "$id" ] || { if [ "$w" != "$name" ]; then rest+=("$w"); else rest+=("$w" ${value:+"$value"}); fi; } ;;
+      --model|--permission-mode|--effort|--add-dir|--agent|--settings|--mcp-config|--fallback-model)
+        if [ "$w" != "$name" ]; then
+          claude_value "$value" || break
+          rest+=("$w")
+        else
+          [ $# -gt 0 ] && [[ $1 != -* ]] && claude_value "$1" || break
+          rest+=("$w" "$1"); shift
+          case $w in --add-dir) kind=-d ;; --mcp-config) kind=-f ;; *) continue ;; esac
+          while [ $# -gt 0 ] && [[ $1 != -* ]] && claude_value "$1"; do
+            if [ "$exact" != 1 ]; then
+              path=$1; [[ $path == /* ]] || path=$folder/$path
+              test "$kind" "$path" || break
+            fi
+            rest+=("$1"); shift
+          done
+        fi ;;
+      *) break ;;
+    esac
+  done
+  for w in "${rest[@]}"; do
+    [[ $w =~ $bare && $w != =* ]] || w="'$w'"
+    out+=("$w")
+  done
+  rest=("${out[@]}")
+}
+
+# Whether claude_options may type this value again; reads its caller's exact and plain. A quote, a backslash
+# (fish reads it inside '...') or a control character (the terminal acts on it as it is typed) never passes.
+claude_value() {
+  if [ "$exact" = 1 ]; then [[ -n $1 && $1 != *[\'\\]* && $1 != *[[:cntrl:]]* ]]; else [[ $1 =~ $plain ]]; fi
 }
 
 # Hidden helpers for the completions and tests.

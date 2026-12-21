@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed
+
+- Restoring a `claude` pane no longer types back what it was asked on the command line. The save kept the whole line without its quotes, so `claude "fix it; rm -rf build"` came back as two commands, run by the shell at boot. Only the options claude was started with are kept now (from a known list, with plain values), plus `--resume` for its conversation. They are read one by one from the running process, so a value with spaces (a folder) comes back whole, quoted.
+- A `claude` pane started with a value containing "claude" (`--model claude-...`) comes back with that option: tmux-resurrect cut the line up to it.
+
 ## 3.5.2
 
 ### Fixed
