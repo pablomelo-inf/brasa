@@ -725,6 +725,21 @@ if [ "${RUN_NETWORK:-0}" = 1 ]; then
   wait_for "grep -qx 'args:--resume $id_b' '$WORK/claude.log'" && ok "restore: claude relaunched with its own conversation (--resume ID)" \
     || fail "claude not relaunched with --resume: $(tr '\n' '|' < "$WORK/claude.log")"
   wait_for "! tmux has-session -t =0 2>/dev/null"
+  # The line in the save is typed as it is. resurrect's "->" form rebuilds it with a sed that cuts up to the last
+  # "claude" in the line, so an option whose value has it ("--model claude-...") was lost.
+  opts="--model claude-opus-5-5"
+  echo "$id_b" > "$WORK/claude-id"
+  rm -rf "$HOME/.claude/sessions"; : > "$WORK/claude.log"
+  tmux respawn-pane -k -t =work: -c "$WORK"
+  tmux send-keys -t =work: "PATH='$WORK/fakebin':\$PATH claude $opts" Enter
+  wait_for "grep -qx 'args:$opts' '$WORK/claude.log'" || fail "fake claude (options) did not start"
+  rm -f "$WORK/claude-id"
+  stop_save
+  no_tmux; : > "$WORK/claude.log"
+  nolocale sh -c "$(unit_cmd ExecStart)"
+  wait_for "grep -qx 'args:$opts --resume $id_b' '$WORK/claude.log'" && ok "restore: claude gets its saved options back as written" \
+    || fail "claude restored with other options: $(tr '\n' '|' < "$WORK/claude.log")"
+  wait_for "! tmux has-session -t =0 2>/dev/null"
   # A pane with an empty title (claude leaves it so at times): resurrect shifted its line and the
   # restore opened it in ~ with a bare shell. It must come back in its folder, with claude.
   mkdir -p "$WORK/notitle"
