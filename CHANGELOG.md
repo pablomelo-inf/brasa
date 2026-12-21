@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- brasa: **Loose terminal** (the button next to "+ New", or `t`): your shell in the window, without tmux. It is listed with the sessions but is not one: it is not saved, `tm ls` does not show it, and it ends when the window closes (which asks first if a program is running in it). It has no history to scroll or search yet.
+
 ### Changed
 
 - brasa: **Browse…** in the new-session dialog opens the system's folder dialog (the desktop portal, the same window other programs use). The window's own list of folders is only used where the desktop has no such dialog. On X11 the dialog stays on top of the window. While it is open, **Create** waits for it.

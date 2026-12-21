@@ -33,6 +33,8 @@ pub enum Search {
 
 /// A live `tmux attach` in a PTY of its own.
 pub struct Terminal {
+    /// A shell without tmux: what needs tmux (history, search) is not there.
+    loose: bool,
     session: String,
     env: Vec<(String, String)>,
     term: Arc<FairMutex<Term<Listener>>>,
@@ -502,23 +504,41 @@ impl Terminal {
         size: (u16, u16),
         repaint: Option<egui::Context>,
     ) -> io::Result<Terminal> {
+        let target = format!("={session}");
+        let command = ["tmux", "attach-session", "-t", &target];
+        Self::spawn(session, false, &command, None, env, size, repaint)
+    }
+
+    /// A loose terminal: SHELL in the folder DIR, without tmux. It ends when it is dropped.
+    pub fn shell(
+        shell: &str,
+        dir: &str,
+        env: &[(String, String)],
+        size: (u16, u16),
+        repaint: Option<egui::Context>,
+    ) -> io::Result<Terminal> {
+        let dir = Some(PathBuf::from(dir)).filter(|d| d.is_dir());
+        Self::spawn("", true, &[shell], dir, env, size, repaint)
+    }
+
+    fn spawn(
+        session: &str,
+        loose: bool,
+        command: &[&str],
+        dir: Option<PathBuf>,
+        env: &[(String, String)],
+        size: (u16, u16),
+        repaint: Option<egui::Context>,
+    ) -> io::Result<Terminal> {
         let mut vars: HashMap<String, String> = env.iter().cloned().collect();
         vars.insert("TERM".into(), "xterm-256color".into());
         vars.insert("COLORTERM".into(), "truecolor".into());
         // env -u: started from a terminal inside tmux, TMUX would make tmux refuse ("nested").
-        let args = [
-            "-u",
-            "TMUX",
-            "-u",
-            "TMUX_PANE",
-            "tmux",
-            "attach-session",
-            "-t",
-        ];
-        let mut args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-        args.push(format!("={session}"));
+        let args = ["-u", "TMUX", "-u", "TMUX_PANE"];
+        let args = args.iter().chain(command).map(|a| a.to_string()).collect();
         let opts = tty::Options {
             shell: Some(tty::Shell::new("env".into(), args)),
+            working_directory: dir,
             env: vars,
             ..Default::default()
         };
@@ -527,6 +547,7 @@ impl Terminal {
         let shared = Arc::new(Shared::default());
         *shared.repaint.lock().unwrap() = repaint;
         let listener = Listener(shared.clone());
+        // No history of its own: tmux keeps it (a loose terminal has none yet).
         let config = Config {
             scrolling_history: 0,
             ..Default::default()
@@ -541,6 +562,7 @@ impl Terminal {
         *shared.to_pty.lock().unwrap() = Some(to_pty.clone());
         event_loop.spawn();
         Ok(Terminal {
+            loose,
             session: session.to_string(),
             env: env.to_vec(),
             term,
@@ -561,6 +583,21 @@ impl Terminal {
             bell_at: None,
             preedit: String::new(),
         })
+    }
+
+    pub fn is_loose(&self) -> bool {
+        self.loose
+    }
+
+    /// Whether the shell of a loose terminal has a program running, in front or behind.
+    pub fn busy(&self) -> bool {
+        let children = format!("/proc/{0}/task/{0}/children", self.pid);
+        std::fs::read_to_string(children).is_ok_and(|c| !c.trim().is_empty())
+    }
+
+    /// The folder the terminal's process is in.
+    pub fn folder(&self) -> Option<PathBuf> {
+        std::fs::read_link(format!("/proc/{}/cwd", self.pid)).ok()
     }
 
     #[cfg(test)]
@@ -631,6 +668,9 @@ impl Terminal {
 
     /// How long the session's history is and where the screen is in it, as tmux says.
     pub fn history(&self) -> Option<History> {
+        if self.loose {
+            return None;
+        }
         let target = format!("={}:", self.session);
         let format = "#{history_size},#{scroll_position},#{pane_in_mode}";
         let out = self.tmux(&["display", "-p", "-t", &target, format]).ok()?;
@@ -639,6 +679,10 @@ impl Terminal {
 
     /// Searches the session's history with tmux's copy mode (the screen shows the match).
     pub fn search(&self, how: &Search) -> Result<(), String> {
+        // Without tmux there is no copy mode, and an empty name would point at some other session.
+        if self.loose {
+            return Ok(());
+        }
         let target = format!("={}:", self.session);
         let copy = |command: &str, arg: Option<&str>| {
             let mut args = vec!["send-keys", "-t", &target, "-X", command];
@@ -696,6 +740,9 @@ impl Terminal {
     /// Scrolls the session to POSITION lines up from the live screen (0: the live screen itself), in
     /// tmux's copy mode; past the oldest line it stops at the oldest.
     pub fn scroll_to(&self, position: u32) {
+        if self.loose {
+            return;
+        }
         let target = format!("={}:", self.session);
         if position == 0 {
             // Outside copy mode tmux says "not in a mode": nothing to do.
@@ -1116,6 +1163,9 @@ impl Terminal {
 
     /// Scrolls the session's history LINES up or down with tmux's copy mode.
     fn scroll_history(&self, up: bool, lines: u32) {
+        if self.loose {
+            return;
+        }
         let target = format!("={}:", self.session);
         let n = lines.to_string();
         if up {
@@ -1793,6 +1843,17 @@ pub(crate) mod tests {
         fn drop(&mut self) {
             self.tmux(&["kill-server"]);
             let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn a_loose_terminal_never_asks_tmux_to_search_or_scroll() {
+        // A tmux that cannot be found: asking it for anything is an error.
+        let env = [("PATH".to_string(), "/nonexistent".to_string())];
+        let mut t = Terminal::shell("/bin/sh", "/tmp", &[], (80, 24), None).unwrap();
+        t.env = env.to_vec();
+        for how in [Search::Find("x".into()), Search::Next, Search::Stop] {
+            assert_eq!(t.search(&how), Ok(()), "{how:?}");
         }
     }
 

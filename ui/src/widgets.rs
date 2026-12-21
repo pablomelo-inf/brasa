@@ -77,24 +77,27 @@ pub(crate) enum SessionChoice {
 }
 
 /// The session actions as menu items, with their keys; the one chosen, if any. DETACH: only a session in use.
+/// A LOOSE terminal can only be closed.
 pub(crate) fn session_items(
     ui: &mut egui::Ui,
     t: &Texts,
     has_session: bool,
     in_use: bool,
+    loose: bool,
 ) -> Option<SessionChoice> {
     let mut chosen = None;
-    if item(ui, t.m_open, "Enter", has_session).clicked() {
+    if item(ui, t.m_open, "Enter", has_session && !loose).clicked() {
         chosen = Some(SessionChoice::Open);
     }
-    if item(ui, t.m_rename, "R", has_session).clicked() {
+    if item(ui, t.m_rename, "R", has_session && !loose).clicked() {
         chosen = Some(SessionChoice::Rename);
     }
     if item(ui, t.m_detach, "D", in_use).clicked() {
         chosen = Some(SessionChoice::Detach);
     }
     ui.separator();
-    if item(ui, t.m_kill, "Del", has_session).clicked() {
+    let kill = if loose { t.loose_close } else { t.m_kill };
+    if item(ui, kill, "Del", has_session).clicked() {
         chosen = Some(SessionChoice::Kill);
     }
     chosen
@@ -219,6 +222,30 @@ pub(crate) fn confirm(ok: bool, make: impl FnOnce() -> Action) -> Outcome {
         Outcome::Run(make())
     } else {
         Outcome::Close
+    }
+}
+
+/// The buttons of a question that ends something: OK in the danger color, and Cancel.
+pub(crate) fn danger(
+    ui: &mut egui::Ui,
+    t: &Texts,
+    ok: &str,
+    make: impl FnOnce() -> Outcome,
+) -> Outcome {
+    let mut chosen = None;
+    ui.horizontal(|ui| {
+        let button = egui::Button::new(RichText::new(ok).color(Color32::WHITE)).fill(color::DANGER);
+        if ui.add(button).clicked() {
+            chosen = Some(true);
+        }
+        if ui.button(t.cancel).clicked() {
+            chosen = Some(false);
+        }
+    });
+    match chosen {
+        Some(true) => make(),
+        Some(false) => Outcome::Close,
+        None => Outcome::Keep,
     }
 }
 
