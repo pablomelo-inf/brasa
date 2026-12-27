@@ -1,7 +1,7 @@
 # Toolchain for the brasa window (egui), used by ui/toolchain.sh and the release workflow.
 # Ubuntu 22.04: a binary built against its libraries also runs on every newer distro, so local builds,
 # CI and the release use this one image. Base image pinned by digest (Dependabot bumps it, same as tests/).
-FROM ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb
+FROM ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
 
 # Building needs only the compiler: egui loads X11/Wayland and OpenGL at run time. The rest is for the
 # smoke test, which opens the real window on a virtual display (xvfb) with software OpenGL (mesa),
